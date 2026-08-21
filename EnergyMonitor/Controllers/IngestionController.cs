@@ -84,21 +84,17 @@ public class IngestionController : ControllerBase
             // ===== Reject implausible per-phase deltas (post-OTA NVS-baseline regression guard) =====
             // A healthy 15s publish reports ~0.00x kWh per phase. After an OTA reboot the device's
             // NVS _snt baseline can regress, making the very first publish report the meter's whole
-            // lifetime (130-250 kWh over a ~1-minute gap). Long-gap catch-up (>= 1h) is handled by
-            // the hourly distribution below; here we only guard the short-gap case where a huge
-            // delta is physically impossible. The absolute meter values remain stored in
-            // EnergySnapshots either way.
+            // lifetime (130-250 kWh over a ~1-minute gap). Apply plausibility check for ALL gap
+            // durations: max plausible = gapHours * 50 kWh/phase/hour + 1 kWh tolerance.
+            // Long-gap catch-up (>= 1h) is distributed hourly below for TOU accuracy.
             const decimal maxKwhPerPhasePerHour = 50.0m;
             decimal gapHoursForPlausibility = prevLastSeen.HasValue && prevLastSeen.Value < data.Timestamp
                 ? (decimal)(data.Timestamp - prevLastSeen.Value).TotalHours
                 : 0;
-            if (gapHoursForPlausibility < 1.0m)
-            {
-                decimal maxPlausible = gapHoursForPlausibility * maxKwhPerPhasePerHour + 1.0m;
-                dA = ClampImplausible(dA, maxPlausible, "A", data.DeviceId);
-                dB = ClampImplausible(dB, maxPlausible, "B", data.DeviceId);
-                dC = ClampImplausible(dC, maxPlausible, "C", data.DeviceId);
-            }
+            decimal maxPlausiblePerPhase = gapHoursForPlausibility * maxKwhPerPhasePerHour + 1.0m;
+            dA = ClampImplausible(dA, maxPlausiblePerPhase, "A", data.DeviceId);
+            dB = ClampImplausible(dB, maxPlausiblePerPhase, "B", data.DeviceId);
+            dC = ClampImplausible(dC, maxPlausiblePerPhase, "C", data.DeviceId);
 
             // Save snapshot + alarms only if saving enabled
             if (savingEnabled)

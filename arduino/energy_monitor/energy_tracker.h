@@ -103,11 +103,15 @@ public:
         if (d > MAX_ENERGY_DELTA) {
             // Large forward jump: the meter kept counting while we could not read
             // it (sensor offline, module reboot). The frame passed CRC, so the
-            // value is authentic — accept as catch-up instead of rejecting,
-            // otherwise this phase stays stuck below the true reading forever.
-            LOGF("[TRACKER] Phase %c: catch-up rebase +%.3f\n", 'A' + phase, d);
+            // value is authentic. Rebase BOTH _cur and _snt so that delta()
+            // returns 0 for this publish instead of the entire gap (which could
+            // be hundreds of kWh if WiFi was down for a long time). The
+            // cumulative energy is preserved in _cur for the next publish.
+            LOGF("[TRACKER] Phase %c: catch-up rebase +%.3f (full rebase)\n", 'A' + phase, d);
             _cur[phase] = adj;
+            _snt[phase] = adj;
             _dirtyCur[phase] = true;
+            _dirtySnt[phase] = true;
             _rolloverCheck();
             _save();
             return true;
@@ -123,7 +127,15 @@ public:
     double delta(int phase) const {
         if (phase < 0 || phase > 2 || !_init[phase]) return 0;
         double d = _cur[phase] - _snt[phase];
-        return (d < 0.001) ? 0 : d;
+        if (d < 0.001) return 0;
+        // Safety cap: never report more than 1 kWh per publish interval.
+        // A normal 15s publish at 10kW continuous load = ~0.042 kWh.
+        // If delta exceeds this, NVS baseline likely regressed.
+        if (d > 1.0) {
+            LOGF("[TRACKER] Phase %c: delta capped %.3f -> 0 (safety cap)\n", 'A' + phase, d);
+            return 0;
+        }
+        return d;
     }
 
     void onSuccess() {
