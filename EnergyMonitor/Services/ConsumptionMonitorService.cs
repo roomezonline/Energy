@@ -1,5 +1,6 @@
 using EnergyMonitor.Data;
 using Microsoft.EntityFrameworkCore;
+using System.Globalization;
 
 namespace EnergyMonitor.Services;
 
@@ -31,6 +32,7 @@ public class ConsumptionMonitorService : BackgroundService
         var now = DateTime.UtcNow;
         var iranTz = TimeZoneInfo.FindSystemTimeZoneById("Iran Standard Time");
         var iranNow = TimeZoneInfo.ConvertTimeFromUtc(now, iranTz);
+        var pc = new PersianCalendar();
 
         var limits = await db.EnergyLimits.Where(l => l.IsActive).ToListAsync();
         if (limits.Count == 0) return;
@@ -64,6 +66,7 @@ public class ConsumptionMonitorService : BackgroundService
     private async Task<decimal> GetConsumption(AppDbContext db, string deviceId, EnergyLimit limit,
         TimeZoneInfo iranTz, DateTime iranNow)
     {
+        var pc = new PersianCalendar();
         DateTime fromUtc;
         switch (limit.PeriodType)
         {
@@ -76,11 +79,12 @@ public class ConsumptionMonitorService : BackgroundService
                 fromUtc = TimeZoneInfo.ConvertTimeToUtc(weekStart, iranTz);
                 break;
             case "Monthly":
-                var monthStart = new DateTime(iranNow.Year, iranNow.Month, 1);
+                var monthStart = pc.ToDateTime(pc.GetYear(iranNow), pc.GetMonth(iranNow), 1, 0, 0, 0, 0);
                 fromUtc = TimeZoneInfo.ConvertTimeToUtc(monthStart, iranTz);
                 break;
             case "Bimonthly":
-                var biMonthStart = new DateTime(iranNow.Year, (iranNow.Month - 1) / 2 * 2 + 1, 1);
+                var persianMonth = pc.GetMonth(iranNow);
+                var biMonthStart = pc.ToDateTime(pc.GetYear(iranNow), (persianMonth - 1) / 2 * 2 + 1, 1, 0, 0, 0, 0);
                 fromUtc = TimeZoneInfo.ConvertTimeToUtc(biMonthStart, iranTz);
                 break;
             default:

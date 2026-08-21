@@ -26,10 +26,10 @@
     {
         <div class="bll-panel">
             <div class="bll-filter-bar">
-                <div class="bll-fg"><label class="bll-fl">مرکز</label><select class="bll-fi" @bind="_selectedCenterId"><option value="@Guid.Empty">انتخاب کنید</option>@foreach (var c in _centers) { <option value="@c.Id">@c.Name</option> }</select></div>
+                <div class="bll-fg"><label class="bll-fl">مرکز</label><select class="bll-fi" @bind="_selectedCenterId" @bind:after="OnCenterChanged"><option value="@Guid.Empty">انتخاب کنید</option>@foreach (var c in _centers) { <option value="@c.Id">@c.Name</option> }</select></div>
                 <div class="bll-fg"><label class="bll-fl">دستگاه</label><select class="bll-fi" @bind="_selectedDeviceId"><option value="">همه دستگاه‌ها</option>@foreach (var d in _devices) { <option value="@d.DeviceId">@d.Name</option> }</select></div>
-                <div class="bll-fg"><label class="bll-fl">از تاریخ</label><input class="bll-fi bll-fi-ltr" @bind="_billFrom" placeholder="۱۴۰۴/۰۱/۰۱" /></div>
-                <div class="bll-fg"><label class="bll-fl">تا تاریخ</label><input class="bll-fi bll-fi-ltr" @bind="_billTo" placeholder="۱۴۰۴/۰۳/۳۱" /></div>
+                <div class="bll-fg"><label class="bll-fl">از تاریخ</label><input data-jdp class="bll-fi bll-fi-ltr" id="billFrom" @bind="_billFrom" placeholder="۱۴۰۴/۰۱/۰۱" /></div>
+                <div class="bll-fg"><label class="bll-fl">تا تاریخ</label><input data-jdp class="bll-fi bll-fi-ltr" id="billTo" @bind="_billTo" placeholder="۱۴۰۴/۰۳/۳۱" /></div>
                 <div class="bll-fg"><label class="bll-fl">تعرفه</label><select class="bll-fi" @bind="_selectedTariffId"><option value="@Guid.Empty">انتخاب کنید</option>@foreach (var t in _tariffs) { <option value="@t.Id">@t.Name</option> }</select></div>
                 <div class="bll-fg bll-fg-act">
                     <button class="bll-btn bll-btn-blue" disabled="@_calculating" @onclick="Calculate">@(_calculating ? "⏳ محاسبه..." : "🔍 محاسبه و ذخیره")</button>
@@ -79,7 +79,7 @@
                             </div>
                             <div class="inv-logo">
                                 <span class="inv-logo-icon">⚡</span>
-                                <div><div class="inv-logo-t">انرژی‌کال</div><div class="inv-logo-s">سامانه پایش هوشمند انرژی</div></div>
+                                <div><div class="inv-logo-t">پایشگر</div><div class="inv-logo-s">سامانه پایش هوشمند انرژی</div></div>
                             </div>
                         </div>
                         <div class="inv-meta">
@@ -221,7 +221,7 @@
                             <div class="inv-sum-r inv-sum-grand"><span>قابل پرداخت</span><span>@P(_billData.GrandTotal, "N0") <small>ریال</small></span></div>
                         </div>
                         <div class="inv-ftr">
-                            <span>صادر شده توسط سامانه انرژی‌کال</span>
+                            <span>صادر شده توسط سامانه پایشگر</span>
                             <span>@P(DateTime.Now, "yyyy/MM/dd HH:mm")</span>
                         </div>
                     </div>
@@ -438,7 +438,7 @@
                 <button class="bll-mh-x" @onclick="() => _showHelp = false">&times;</button>
             </div>
             <div class="bll-mb">
-                <p>سیستم صورتحساب انرژی‌کال از <strong>۴ بخش</strong> تشکیل شده که در تب‌های بالا قابل دسترسی هستند. هر تب توضیح داده می‌شود:</p>
+                <p>سیستم صورتحساب پایشگر از <strong>۴ بخش</strong> تشکیل شده که در تب‌های بالا قابل دسترسی هستند. هر تب توضیح داده می‌شود:</p>
 
                 <div class="bll-hlp-sep"></div>
                 <div class="bll-hlp-tab-t">
@@ -816,6 +816,7 @@
             var from = iranNow.AddDays(-30);
             _billFrom = $"{pc.GetYear(from):D4}/{pc.GetMonth(from):D2}/{pc.GetDayOfMonth(from):D2}";
             StateHasChanged();
+            try { await JSRuntime.InvokeVoidAsync("initJalaliDatepicker"); } catch { }
         }
     }
 
@@ -833,6 +834,19 @@
         }
         catch (Exception ex) { _billResult = $"خطا در بارگذاری: {ex.Message}"; }
         _loading = false;
+    }
+
+    private async Task OnCenterChanged()
+    {
+        _selectedDeviceId = "";
+        _devices = new();
+        if (_selectedCenterId == Guid.Empty) return;
+        try
+        {
+            var deviceJson = await Http.GetFromJsonAsync<System.Text.Json.JsonElement>($"api/v2/devices/by-center/{_selectedCenterId}");
+            _devices = deviceJson.EnumerateArray().Select(el => new DeviceRef { DeviceId = el.GetProperty("deviceId").GetString() ?? "", Name = el.GetProperty("displayName").GetString() ?? "" }).ToList();
+        }
+        catch { _billResult = "خطا در بارگذاری دستگاه‌ها"; }
     }
 
     private void SwitchTab(string tab) { _activeTab = tab; StateHasChanged(); }
@@ -937,13 +951,17 @@
     private async Task Calculate()
     {
         if (_selectedCenterId == Guid.Empty) { _billResult = "مرکز را انتخاب کنید"; return; }
-        if (string.IsNullOrEmpty(_billFrom) || string.IsNullOrEmpty(_billTo)) { _billResult = "بازه تاریخ را انتخاب کنید"; return; }
+        var from = await JSRuntime.InvokeAsync<string>("getDateInput", "billFrom");
+        var to = await JSRuntime.InvokeAsync<string>("getDateInput", "billTo");
+        if (string.IsNullOrEmpty(from)) from = _billFrom;
+        if (string.IsNullOrEmpty(to)) to = _billTo;
+        if (string.IsNullOrEmpty(_billFrom) || string.IsNullOrEmpty(_billTo) || string.IsNullOrEmpty(from) || string.IsNullOrEmpty(to)) { _billResult = "بازه تاریخ را انتخاب کنید"; return; }
         _calculating = true; _billData = null;
         try
         {
-            var req = new BillingCalculationRequest { CenterId = _selectedCenterId, DeviceId = string.IsNullOrEmpty(_selectedDeviceId) ? null : _selectedDeviceId, FromDate = _billFrom, ToDate = _billTo, TariffId = _selectedTariffId == Guid.Empty ? null : _selectedTariffId };
+            var req = new BillingCalculationRequest { CenterId = _selectedCenterId, DeviceId = string.IsNullOrEmpty(_selectedDeviceId) ? null : _selectedDeviceId, FromDate = from, ToDate = to, TariffId = _selectedTariffId == Guid.Empty ? null : _selectedTariffId };
             var res = await Http.PostAsJsonAsync("/api/v2/billing/calculate", req);
-            if (res.IsSuccessStatusCode) { _billData = await res.Content.ReadFromJsonAsync<BillingResultDto>(); _saveInvoice = false; _lastCalcFrom = _billFrom; _lastCalcTo = _billTo; }
+            if (res.IsSuccessStatusCode) { _billData = await res.Content.ReadFromJsonAsync<BillingResultDto>(); _saveInvoice = false; _lastCalcFrom = from; _lastCalcTo = to; }
             else { var err = await res.Content.ReadAsStringAsync(); _billResult = $"خطا: {err}"; }
         }
         catch (Exception ex) { _billResult = $"خطا در محاسبه: {ex.Message}"; }

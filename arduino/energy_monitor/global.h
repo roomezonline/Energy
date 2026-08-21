@@ -6,7 +6,7 @@
 #include "rtc_manager.h"
 
 
-#define CURRENT_VERSION "4.0"
+#define CURRENT_VERSION "7.0"
 
 // ============================================================
 //  Pins
@@ -44,7 +44,7 @@ const unsigned long PUBLISH_INTERVAL_MS = 15000;
 const unsigned long WINDOW_MS          = 15000;   
 
 
-const String  AP_SSID            = "EnergyCal-Setup";
+const String  AP_SSID            = "Paishgar-Setup";
 const String  AP_PASSWORD        = "2537025370";  
 
 // ============================================================

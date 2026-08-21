@@ -36,7 +36,9 @@ public class ReportsController : ControllerBase
         var iranTz = TimeZoneInfo.FindSystemTimeZoneById("Iran Standard Time");
         var pc = new PersianCalendar();
         var iranNow = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, iranTz);
-        var fromDate = string.IsNullOrEmpty(from) ? new DateTime(iranNow.Year, iranNow.Month, 1) : ParsePersianDate(from, pc);
+        var fromDate = string.IsNullOrEmpty(from)
+            ? pc.ToDateTime(pc.GetYear(iranNow), pc.GetMonth(iranNow), 1, 0, 0, 0, 0)
+            : ParsePersianDate(from, pc);
         var toDate = string.IsNullOrEmpty(to) ? iranNow : ParsePersianDate(to, pc).AddDays(1);
         var fromUtc = TimeZoneInfo.ConvertTimeToUtc(fromDate, iranTz);
         var toUtc = TimeZoneInfo.ConvertTimeToUtc(toDate, iranTz);
@@ -112,7 +114,9 @@ public class ReportsController : ControllerBase
         var iranTz = TimeZoneInfo.FindSystemTimeZoneById("Iran Standard Time");
         var pc = new PersianCalendar();
         var iranNow = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, iranTz);
-        var fromDate = string.IsNullOrEmpty(from) ? new DateTime(iranNow.Year, iranNow.Month, 1) : ParsePersianDate(from, pc);
+        var fromDate = string.IsNullOrEmpty(from)
+            ? pc.ToDateTime(pc.GetYear(iranNow), pc.GetMonth(iranNow), 1, 0, 0, 0, 0)
+            : ParsePersianDate(from, pc);
         var toDate = string.IsNullOrEmpty(to) ? iranNow : ParsePersianDate(to, pc).AddDays(1);
         var fromUtc = TimeZoneInfo.ConvertTimeToUtc(fromDate, iranTz);
         var toUtc = TimeZoneInfo.ConvertTimeToUtc(toDate, iranTz);
@@ -183,7 +187,9 @@ public class ReportsController : ControllerBase
         var iranTz = TimeZoneInfo.FindSystemTimeZoneById("Iran Standard Time");
         var pc = new PersianCalendar();
         var iranNow = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, iranTz);
-        var fromDate = string.IsNullOrEmpty(from) ? new DateTime(iranNow.Year, iranNow.Month, 1) : ParsePersianDate(from, pc);
+        var fromDate = string.IsNullOrEmpty(from)
+            ? pc.ToDateTime(pc.GetYear(iranNow), pc.GetMonth(iranNow), 1, 0, 0, 0, 0)
+            : ParsePersianDate(from, pc);
         var toDate = string.IsNullOrEmpty(to) ? iranNow : ParsePersianDate(to, pc).AddDays(1);
         var fromUtc = TimeZoneInfo.ConvertTimeToUtc(fromDate, iranTz);
         var toUtc = TimeZoneInfo.ConvertTimeToUtc(toDate, iranTz);

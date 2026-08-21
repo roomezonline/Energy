@@ -175,6 +175,25 @@
                     }
                 </button>
             </div>
+
+            @* Danger zone — one-shot data reset *@
+            <div class="cfg-danger">
+                <div class="cfg-danger-b">
+                    <div class="cfg-danger-t">🔄 ریست داده مصرف</div>
+                    <div class="cfg-danger-d">تمام داده‌های مصرف، صورتحساب‌ها و پیک‌های این دستگاه پاک شده و دستگاه از صفر شروع به شمارش می‌کند. تنظیمات دست‌نخورده می‌ماند.</div>
+                </div>
+                <button class="cfg-btn cfg-btn-reset" @onclick="AskReset" disabled="@_resetting">
+                    @if (_resetting)
+                    {
+                        <span class="cfg-btn-spinner"></span>
+                        <span>در حال ارسال...</span>
+                    }
+                    else
+                    {
+                        <span>ریست دیتا</span>
+                    }
+                </button>
+            </div>
         }
         else if (!string.IsNullOrEmpty(_selectedDeviceId) && _cfg == null && !_loading)
         {
@@ -213,6 +232,37 @@
         </div>
     </div>
 }
+
+@* Reset-data confirm modal *@
+@if (_resetTarget is not null)
+{
+    <div class="cfg-overlay" @onclick="() => _resetTarget = null">
+        <div class="cfg-modal cfg-modal-reset" @onclick:stopPropagation>
+            <div class="cfg-mh">
+                <span class="cfg-mh-icon cfg-mh-icon-warn">⚠️</span>
+                <span class="cfg-mh-t cfg-mh-t-warn">ریست داده مصرف</span>
+                <button class="cfg-mh-x" @onclick="() => _resetTarget = null">&times;</button>
+            </div>
+            <div class="cfg-mb">
+                <p class="cfg-reset-msg">
+                    آیا از ریست کردن داده‌های مصرف دستگاه
+                    <strong>@_resetTarget.DisplayName (@_resetTarget.DeviceId)</strong> مطمئن هستید؟
+                </p>
+                <div class="cfg-reset-list">
+                    <div class="cfg-reset-item">📉 مصرف لحظه‌ای و دوره‌ای (دلتاها)</div>
+                    <div class="cfg-reset-item">⚡ پیک جریان و پیک توان</div>
+                    <div class="cfg-reset-item">🧾 صورتحساب‌های صادر شده</div>
+                    <div class="cfg-reset-item">📊 اسنپ‌شات‌های ثبت شده</div>
+                </div>
+                <div class="cfg-reset-note">این عملیات غیرقابل بازگشت است و همزمان یک دستور ریست به خود دستگاه ارسال می‌شود. تنظیمات دستگاه حفظ می‌شود.</div>
+            </div>
+            <div class="cfg-mf">
+                <button class="cfg-btn cfg-btn-cancel" @onclick="() => _resetTarget = null">انصراف</button>
+                <button class="cfg-btn cfg-btn-danger" @onclick="ConfirmReset" disabled="@_resetting">@(_resetting ? "در حال ریست..." : "بله، ریست کن")</button>
+            </div>
+        </div>
+    </div>
+}
 }
 else
 {
@@ -228,7 +278,8 @@ else
     private List<RawDevice> _devices = new();
     private string _selectedDeviceId = "";
     private CfgModel? _cfg;
-    private bool _loading, _saving, _showHelp;
+    private bool _loading, _saving, _showHelp, _resetting;
+    private RawDevice? _resetTarget;
 
     private RawDevice? _selectedDevice => _devices.FirstOrDefault(d => d.DeviceId == _selectedDeviceId);
 
@@ -250,6 +301,29 @@ else
         try { _cfg = await Http.GetFromJsonAsync<CfgModel>($"api/v2/config/{_selectedDeviceId}"); }
         catch { Toast.ShowError("خطا در دریافت تنظیمات"); }
         _loading = false; StateHasChanged();
+    }
+
+    private void AskReset() => _resetTarget = _selectedDevice;
+
+    private async Task ConfirmReset()
+    {
+        if (_resetTarget is null) return;
+        _resetting = true; StateHasChanged();
+        try
+        {
+            var resp = await Http.PostAsync($"api/devices/{_resetTarget.Id}/reset-data", null);
+            if (resp.IsSuccessStatusCode)
+            {
+                Toast.ShowSuccess("دستور ریست ثبت شد؛ با اتصال بعدی دستگاه اعمال می‌شود");
+                _resetTarget = null;
+            }
+            else
+            {
+                Toast.ShowError($"خطا در اجرای ریست ({resp.StatusCode})");
+            }
+        }
+        catch { Toast.ShowError("خطا در ارتباط با سرور"); }
+        finally { _resetting = false; StateHasChanged(); }
     }
 
     private async Task SaveConfig()
@@ -284,6 +358,7 @@ else
 
     public class RawDevice
     {
+        public Guid Id { get; set; }
         public string DeviceId { get; set; } = "";
         public string DisplayName { get; set; } = "";
         public string? MacAddress { get; set; }
@@ -385,6 +460,27 @@ else
 
 /* Save bar */
 .cfg-save-bar{text-align:center;padding:8px 0 16px}
+
+/* Danger zone — data reset */
+.cfg-danger{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:16px 18px;background:linear-gradient(135deg,var(--red-bg),#fef2f2);border:1px solid #fecaca;border-radius:14px;margin-bottom:8px;flex-wrap:wrap}
+.cfg-danger-b{flex:1;min-width:220px}
+.cfg-danger-t{font-size:14px;font-weight:700;color:#991b1b;margin-bottom:4px}
+.cfg-danger-d{font-size:12px;color:#b91c1c;line-height:1.7}
+.cfg-btn-reset{background:#fff;color:#dc2626;border:1px solid #fecaca;padding:10px 18px}
+.cfg-btn-reset:hover{background:#dc2626;color:#fff;box-shadow:0 6px 16px rgba(220,38,38,.25);transform:translateY(-1px)}
+.cfg-btn-reset:disabled{opacity:.5;cursor:not-allowed;transform:none;box-shadow:none}
+.cfg-btn-cancel{background:var(--bg);color:var(--text-secondary);border:1px solid var(--border)}
+.cfg-btn-cancel:hover{background:var(--bg-alt)}
+.cfg-btn-danger{background:var(--red);color:#fff;padding:12px 24px;font-size:14px}
+.cfg-btn-danger:hover{box-shadow:0 6px 16px rgba(220,38,38,.3);transform:translateY(-1px)}
+.cfg-btn-danger:disabled{opacity:.5;cursor:not-allowed;transform:none;box-shadow:none}
+.cfg-modal-reset{max-width:460px}
+.cfg-mh-icon-warn{font-size:20px}
+.cfg-mh-t-warn{color:#dc2626}
+.cfg-reset-msg{font-size:14px;line-height:1.8;color:var(--text);margin-bottom:14px}
+.cfg-reset-list{display:flex;flex-direction:column;gap:8px;background:var(--red-bg);border:1px solid #fecaca;border-radius:10px;padding:12px 14px;margin-bottom:12px}
+.cfg-reset-item{font-size:12.5px;color:#7f1d1d;font-weight:600}
+.cfg-reset-note{font-size:12px;color:var(--text-secondary);line-height:1.7;background:var(--gold-bg);border-right:3px solid var(--gold);padding:10px 14px;border-radius:10px;color:#92400e}
 
 /* Empty state */
 .cfg-empty{text-align:center;padding:50px 20px}

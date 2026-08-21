@@ -34,7 +34,7 @@ public class ReportsController : ControllerBase
         var iranNow = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, iranTz);
 
         var fromDate = string.IsNullOrEmpty(from)
-            ? new DateTime(iranNow.Year, iranNow.Month, 1)
+            ? pc.ToDateTime(pc.GetYear(iranNow), pc.GetMonth(iranNow), 1, 0, 0, 0, 0)
             : ParsePersianDate(from, pc);
         var toDate = string.IsNullOrEmpty(to)
             ? iranNow
@@ -135,7 +135,7 @@ public class ReportsController : ControllerBase
         var iranNow = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, iranTz);
 
         var fromDate = string.IsNullOrEmpty(from)
-            ? new DateTime(iranNow.Year, iranNow.Month, 1)
+            ? pc.ToDateTime(pc.GetYear(iranNow), pc.GetMonth(iranNow), 1, 0, 0, 0, 0)
             : ParsePersianDate(from, pc);
         var toDate = string.IsNullOrEmpty(to)
             ? iranNow
@@ -218,7 +218,7 @@ public class ReportsController : ControllerBase
         var iranNow = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, iranTz);
 
         var fromDate = string.IsNullOrEmpty(from)
-            ? new DateTime(iranNow.Year, iranNow.Month, 1)
+            ? pc.ToDateTime(pc.GetYear(iranNow), pc.GetMonth(iranNow), 1, 0, 0, 0, 0)
             : ParsePersianDate(from, pc);
         var toDate = string.IsNullOrEmpty(to)
             ? iranNow

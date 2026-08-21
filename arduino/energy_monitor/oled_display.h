@@ -328,7 +328,6 @@ private:
 
     static const uint8_t _slidePriority[SLIDE_COUNT];
     static const uint16_t _slideDuration[SLIDE_COUNT];
-    static const uint16_t _slideInterval[SLIDE_COUNT];
 
     bool _otaMode = false;
     unsigned long _otaDismiss = 0;
@@ -448,49 +447,40 @@ private:
         }
     }
 
+    // Slides 0-5 belong to a phase; they only show while that phase is connected
+    bool _phaseSlideConnected(const EnergyData& data, int idx) {
+        if (idx <= 1) return data.phaseA.connected;
+        if (idx <= 3) return data.phaseB.connected;
+        if (idx <= 5) return data.phaseC.connected;
+        return true;
+    }
+
+    // Cycle-based scheduler: every slide shows exactly once per cycle, in
+    // priority order. This prevents high-priority slides (L1/L2/L3) from
+    // starving the temperature / internet / date slides forever.
     int _pickNextSlide(const EnergyData& data) {
-        unsigned long now = millis();
         int best = -1;
         int bestPrio = 999;
 
         for (int i = 0; i < SLIDE_COUNT; i++) {
-            if (i <= 5) {
-                bool phaseConnected = false;
-                if (i <= 1) phaseConnected = data.phaseA.connected;
-                else if (i <= 3) phaseConnected = data.phaseB.connected;
-                else phaseConnected = data.phaseC.connected;
-                if (!phaseConnected) continue;
-            }
+            if (_slideLastShown[i] != 0) continue;          // already shown this cycle
+            if (!_phaseSlideConnected(data, i)) continue;   // phase off → skip
+            if (_slidePriority[i] < bestPrio) { bestPrio = _slidePriority[i]; best = i; }
+        }
 
-            if (now - _slideLastShown[i] >= _slideInterval[i]) {
-                if (_slidePriority[i] < bestPrio) {
-                    bestPrio = _slidePriority[i];
-                    best = i;
-                }
+        if (best < 0) {
+            // Cycle complete — start a new one. Slides of disconnected phases
+            // are marked "shown" so they cannot starve the other slides.
+            for (int i = 0; i < SLIDE_COUNT; i++) {
+                _slideLastShown[i] = _phaseSlideConnected(data, i) ? 0 : 1;
+            }
+            for (int i = 0; i < SLIDE_COUNT; i++) {
+                if (_slideLastShown[i] != 0) continue;
+                if (_slidePriority[i] < bestPrio) { bestPrio = _slidePriority[i]; best = i; }
             }
         }
 
-        if (best >= 0) {
-            _slideLastShown[best] = now;
-            return best;
-        }
-
-        unsigned long oldest = now;
-        best = 0;
-        for (int i = 0; i < SLIDE_COUNT; i++) {
-            if (i <= 5) {
-                bool phaseConnected = false;
-                if (i <= 1) phaseConnected = data.phaseA.connected;
-                else if (i <= 3) phaseConnected = data.phaseB.connected;
-                else phaseConnected = data.phaseC.connected;
-                if (!phaseConnected) continue;
-            }
-            if (_slideLastShown[i] < oldest) {
-                oldest = _slideLastShown[i];
-                best = i;
-            }
-        }
-        _slideLastShown[best] = now;
+        _slideLastShown[best] = 1;
         return best;
     }
 
@@ -836,6 +826,5 @@ private:
 
 const uint8_t OledDisplay::_slidePriority[9] = { 0, 0, 1, 1, 2, 2, 3, 4, 5 };
 const uint16_t OledDisplay::_slideDuration[9] = { 3500, 3000, 3500, 3000, 3500, 3000, 3000, 2000, 2000 };
-const uint16_t OledDisplay::_slideInterval[9] = { 6000, 6000, 8000, 8000, 10000, 10000, 8000, 14000, 18000 };
 
 #endif

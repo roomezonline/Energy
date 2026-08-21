@@ -232,6 +232,14 @@ public:
     void setServerReachable(bool r) { _serverReachable = r; }
     bool isServerReachable() const { return _serverReachable; }
 
+    // True when the server asks the device to reset its tracked consumption data
+    // (sent once; the device acls via resetAck in the next publish payload).
+    bool isResetDataPending(const String& json) {
+        bool found;
+        int v = _extractInt(json, "\"resetData\":", found);
+        return found && v != 0;
+    }
+
     void printConfig(Stream& s) const {
         s.printf("[CONFIG] localMode=%d source=%s publishMs=%d\n",
             _localMode, _localMode ? "local" : "server", _publishIntervalMs);

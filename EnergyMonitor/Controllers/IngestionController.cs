@@ -59,6 +59,17 @@ public class IngestionController : ControllerBase
             // Load device + center (capture prevLastSeen BEFORE updating)
             var device = await _db.Devices.FirstOrDefaultAsync(d => d.DeviceId == data.DeviceId);
             DateTime? prevLastSeen = device?.LastSeenAt;
+
+            // ===== One-shot data-reset handshake =====
+            // A reset was requested from the dashboard. If the device already executed
+            // the command (resetAck in payload) clear the flag; otherwise the response
+            // below carries resetData:true exactly once (kept pending until acked).
+            if (device is not null && device.ResetPending && data.ResetAck)
+            {
+                _log.LogInformation("Device {Device} confirmed data reset (ack) - clearing pending flag", data.DeviceId);
+                device.ResetPending = false;
+                device.ResetRequestedAt = null;
+            }
             Center? center = null;
             if (device is not null)
             {
@@ -68,6 +79,25 @@ public class IngestionController : ControllerBase
                 device.PhaseCConnected = data.PhaseC?.Connected ?? true;
 
                 center = await _db.Centers.FirstOrDefaultAsync(c => c.Id == device.CenterId);
+            }
+
+            // ===== Reject implausible per-phase deltas (post-OTA NVS-baseline regression guard) =====
+            // A healthy 15s publish reports ~0.00x kWh per phase. After an OTA reboot the device's
+            // NVS _snt baseline can regress, making the very first publish report the meter's whole
+            // lifetime (130-250 kWh over a ~1-minute gap). Long-gap catch-up (>= 1h) is handled by
+            // the hourly distribution below; here we only guard the short-gap case where a huge
+            // delta is physically impossible. The absolute meter values remain stored in
+            // EnergySnapshots either way.
+            const decimal maxKwhPerPhasePerHour = 50.0m;
+            decimal gapHoursForPlausibility = prevLastSeen.HasValue && prevLastSeen.Value < data.Timestamp
+                ? (decimal)(data.Timestamp - prevLastSeen.Value).TotalHours
+                : 0;
+            if (gapHoursForPlausibility < 1.0m)
+            {
+                decimal maxPlausible = gapHoursForPlausibility * maxKwhPerPhasePerHour + 1.0m;
+                dA = ClampImplausible(dA, maxPlausible, "A", data.DeviceId);
+                dB = ClampImplausible(dB, maxPlausible, "B", data.DeviceId);
+                dC = ClampImplausible(dC, maxPlausible, "C", data.DeviceId);
             }
 
             // Save snapshot + alarms only if saving enabled
@@ -209,6 +239,7 @@ public class IngestionController : ControllerBase
                 device = data.DeviceId,
                 power = totalPower,
                 energy = totalEnergy,
+                resetData = device?.ResetPending ?? false,
                 serverTime = utc.ToString("o"),
                 persianTime = JalaliDateTimeHelper.ToPersianDateTimeString(nowIran),
                 phaseCount = device?.PhaseCount ?? 3,
@@ -247,6 +278,15 @@ public class IngestionController : ControllerBase
         }
         return delta;
     }
+
+    private decimal ClampImplausible(decimal delta, decimal maxPlausible, string phase, string deviceId)
+    {
+        if (delta <= maxPlausible) return delta;
+        _log.LogWarning(
+            "Ingestion: implausible delta {Phase}={Delta:F3} kWh (max plausible {Max:F3} kWh over gap) for {Device} - NVS-baseline regression, zeroed",
+            phase, delta, maxPlausible, deviceId);
+        return 0;
+    }
 }
 
 public class EnergyDataDto
@@ -264,6 +304,8 @@ public class EnergyDataDto
     public WindowDataDto? PhaseBWin { get; set; }
     public WindowDataDto? PhaseCWin { get; set; }
     public OutageDataDto? Outage { get; set; }
+    [JsonPropertyName("resetAck")]
+    public bool ResetAck { get; set; }
 }
 
 public class PhaseDataDto

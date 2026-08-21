@@ -60,6 +60,20 @@ public static class JalaliDateTimeHelper
         return TimeZoneInfo.ConvertTimeFromUtc(utcDateTime, _iranTz);
     }
 
+    // Start of the current Persian month for a given Iran-local time
+    // (returns an unspecified-kind DateTime intended as Iran local time).
+    public static DateTime PersianMonthStart(DateTime iranLocalTime)
+    {
+        var pc = _pc.Value;
+        return pc.ToDateTime(pc.GetYear(iranLocalTime), pc.GetMonth(iranLocalTime), 1, 0, 0, 0, 0);
+    }
+
+    // Start of the current Persian month as UTC.
+    public static DateTime PersianMonthStartUtc(DateTime utcDateTime)
+    {
+        return TimeZoneInfo.ConvertTimeToUtc(PersianMonthStart(UtcToIran(utcDateTime)), _iranTz);
+    }
+
     public static string ToPersianDateTimeStringFromUtc(DateTime utcDateTime)
     {
         var iran = UtcToIran(utcDateTime);

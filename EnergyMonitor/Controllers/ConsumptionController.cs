@@ -1,4 +1,5 @@
 using EnergyMonitor.Data;
+using EnergyMonitor.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -30,7 +31,8 @@ public class ConsumptionController : ControllerBase
         var iranTz = TimeZoneInfo.FindSystemTimeZoneById("Iran Standard Time");
         var iranNow = TimeZoneInfo.ConvertTimeFromUtc(now, iranTz);
         var todayStart = TimeZoneInfo.ConvertTimeToUtc(iranNow.Date, iranTz);
-        var monthStart = TimeZoneInfo.ConvertTimeToUtc(new DateTime(iranNow.Year, iranNow.Month, 1), iranTz);
+        // Persian (Jalali) month start — NOT the Gregorian month boundary
+        var monthStart = JalaliDateTimeHelper.PersianMonthStartUtc(now);
 
         IQueryable<EnergyConsumption> consQ = _db.EnergyConsumptions.Where(e => e.DeviceId == deviceId);
 
@@ -113,9 +115,10 @@ public class ConsumptionController : ControllerBase
         var deviceId = device.DeviceId;
         var iranTz = TimeZoneInfo.FindSystemTimeZoneById("Iran Standard Time");
         var iranNow = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, iranTz);
+        var pc = new System.Globalization.PersianCalendar();
+        var currentMonthStart = pc.ToDateTime(pc.GetYear(iranNow), pc.GetMonth(iranNow), 1, 0, 0, 0, 0);
 
-        var overallStart = TimeZoneInfo.ConvertTimeToUtc(
-            new DateTime(iranNow.AddMonths(-months).Year, iranNow.AddMonths(-months).Month, 1), iranTz);
+        var overallStart = TimeZoneInfo.ConvertTimeToUtc(pc.AddMonths(currentMonthStart, -(months - 1)), iranTz);
         var allCons = await _db.EnergyConsumptions
             .Where(e => e.DeviceId == deviceId && e.Timestamp >= overallStart)
             .ToListAsync();
@@ -123,17 +126,17 @@ public class ConsumptionController : ControllerBase
         var monthlyData = new List<object>();
         for (int i = 0; i < months; i++)
         {
-            var m = iranNow.AddMonths(-(months - 1 - i));
-            var start = TimeZoneInfo.ConvertTimeToUtc(new DateTime(m.Year, m.Month, 1), iranTz);
-            var end = start.AddMonths(1);
+            var startIran = pc.AddMonths(currentMonthStart, -(months - 1 - i));
+            var start = TimeZoneInfo.ConvertTimeToUtc(startIran, iranTz);
+            var end = TimeZoneInfo.ConvertTimeToUtc(pc.AddMonths(startIran, 1), iranTz);
 
             var totalKWh = allCons.Where(e => e.Timestamp >= start && e.Timestamp < end)
                 .Sum(e => e.DeltaA + e.DeltaB + e.DeltaC);
 
             monthlyData.Add(new
             {
-                year = m.Year,
-                month = m.Month,
+                year = pc.GetYear(startIran),
+                month = pc.GetMonth(startIran),
                 totalKWh = Math.Round(totalKWh, 4)
             });
         }

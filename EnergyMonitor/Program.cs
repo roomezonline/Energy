@@ -241,6 +241,18 @@ END");
     }
     catch (Exception ex) { logger.LogWarning(ex, "Migration: Phase connection columns"); }
 
+    // Add ResetPending columns (one-shot device data-reset flag) to Devices
+    try
+    {
+        db.Database.ExecuteSqlRaw(@"
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Devices') AND name = 'ResetPending')
+BEGIN
+    ALTER TABLE Devices ADD ResetPending bit NOT NULL DEFAULT 0;
+    ALTER TABLE Devices ADD ResetRequestedAt datetime2 NULL;
+END");
+    }
+    catch (Exception ex) { logger.LogWarning(ex, "Migration: ResetPending column"); }
+
     // Add PhaseCount column (1=single-phase, 3=three-phase)
     try
     {

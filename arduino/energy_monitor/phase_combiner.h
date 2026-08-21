@@ -137,9 +137,9 @@ private:
                 // 15-second window: energy can only increase slightly
                 // Negative delta = PZEM noise/failure, not wrap
                 float delta = w.lastEnergy - w.energyStart;
-                // Max plausible delta for this window: MAX_ENERGY_DELTA × WINDOW_MS / 1000 × phases
-                float maxWindowDelta = MAX_ENERGY_DELTA * (WINDOW_MS / 1000.0f);
-                if (isnan(delta) || delta < 0 || delta > maxWindowDelta) delta = 0;
+                // Keep positive deltas as-is: a catch-up jump after a sensor
+                // offline gap is real consumption (CRC-valid), not corruption
+                if (isnan(delta) || delta < 0) delta = 0;
                 wr.deltaEnergy = delta;
                 wr.valid = true;
             } else {

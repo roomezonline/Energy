@@ -87,7 +87,8 @@ public class DashboardController : ControllerBase
         var iranTz = TimeZoneInfo.FindSystemTimeZoneById("Iran Standard Time");
         var iranNow = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, iranTz);
         var todayUtc = TimeZoneInfo.ConvertTimeToUtc(iranNow.Date, iranTz);
-        var monthStart = TimeZoneInfo.ConvertTimeToUtc(new DateTime(iranNow.Year, iranNow.Month, 1, 0, 0, 0), iranTz);
+        // Persian (Jalali) month start — NOT the Gregorian month boundary
+        var monthStart = JalaliDateTimeHelper.PersianMonthStartUtc(DateTime.UtcNow);
 
         var todayKWh = await _db.EnergyConsumptions
             .Where(c => c.DeviceId == device.DeviceId && c.Timestamp >= todayUtc)

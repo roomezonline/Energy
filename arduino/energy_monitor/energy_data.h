@@ -49,6 +49,8 @@ struct EnergyData {
     WindowAgg winA, winB, winC;
     OutagePayload outage;
 
+    bool resetAck = false;
+
     String toJson() const {
         String j;
         j.reserve(512);
@@ -63,6 +65,9 @@ struct EnergyData {
         j += _safeNum(frequency, 2);
         j += ",\"temp\":";
         j += _safeNum(temperature, 1);
+
+        j += ",\"resetAck\":";
+        j += String(resetAck ? "true" : "false");
 
         auto addPhase = [&](const String& name, const PhaseData& p) {
             j += ",\"";

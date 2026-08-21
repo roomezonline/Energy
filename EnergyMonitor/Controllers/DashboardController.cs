@@ -48,7 +48,8 @@ public class DashboardController : ControllerBase
         var iranTz = TimeZoneInfo.FindSystemTimeZoneById("Iran Standard Time");
         var iranNow = TimeZoneInfo.ConvertTimeFromUtc(nowUtc, iranTz);
         var todayStart = TimeZoneInfo.ConvertTimeToUtc(iranNow.Date, iranTz);
-        var monthStart = TimeZoneInfo.ConvertTimeToUtc(new DateTime(iranNow.Year, iranNow.Month, 1), iranTz);
+        // Persian (Jalali) month start — NOT the Gregorian month boundary
+        var monthStart = JalaliDateTimeHelper.PersianMonthStartUtc(nowUtc);
 
         // Consumption from EnergyConsumptions — sanitized SUM
         decimal SanitizeSum(decimal val) => val < 0 || val > 5000 ? 0 : val;

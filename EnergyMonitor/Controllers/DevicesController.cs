@@ -12,8 +12,13 @@ namespace EnergyMonitor.Controllers;
 public class DevicesController : ControllerBase
 {
     private readonly AppDbContext _db;
+    private readonly ILogger<DevicesController> _log;
 
-    public DevicesController(AppDbContext db) => _db = db;
+    public DevicesController(AppDbContext db, ILogger<DevicesController> log)
+    {
+        _db = db;
+        _log = log;
+    }
 
     [HttpGet]
     public async Task<IActionResult> GetAll()
@@ -114,6 +119,58 @@ public class DevicesController : ControllerBase
         _db.Devices.Remove(device);
         await _db.SaveChangesAsync();
         return NoContent();
+    }
+
+    // One-shot "reset data" — deletes this device's consumption data, peak data,
+    // snapshots and (center-level) invoices, then arms ResetPending so the next
+    // publish tells the Arduino to reset its own tracker once. Device settings are
+    // untouched.
+    [Authorize(Roles = "SuperAdmin,RegionalAdmin,Admin")]
+    [HttpPost("{id:guid}/reset-data")]
+    public async Task<IActionResult> ResetData(Guid id, CancellationToken ct)
+    {
+        var device = await _db.Devices.FindAsync(id);
+        if (device is null) return NotFound(new { error = "دستگاه یافت نشد" });
+
+        var deviceId = device.DeviceId;
+        var strategy = _db.Database.CreateExecutionStrategy();
+        return await strategy.ExecuteAsync(async () =>
+        {
+            await using var tx = await _db.Database.BeginTransactionAsync(ct);
+
+            // Invoices are per-center — remove the ones aggregating this device's consumption
+            var invoiceIds = await _db.Invoices
+                .Where(i => i.CenterId == device.CenterId)
+                .Select(i => i.Id)
+                .ToListAsync(ct);
+            var invoiceDetails = 0;
+            if (invoiceIds.Count > 0)
+            {
+                invoiceDetails = await _db.InvoiceDetails
+                    .Where(d => invoiceIds.Contains(d.InvoiceId))
+                    .ExecuteDeleteAsync(ct);
+                await _db.Invoices.Where(i => invoiceIds.Contains(i.Id)).ExecuteDeleteAsync(ct);
+            }
+
+            var consumptions = await _db.EnergyConsumptions
+                .Where(c => c.DeviceId == deviceId)
+                .ExecuteDeleteAsync(ct);
+            var snapshots = await _db.EnergySnapshots
+                .Where(s => s.DeviceId == deviceId)
+                .ExecuteDeleteAsync(ct);
+
+            device.ResetPending = true;
+            device.ResetRequestedAt = DateTime.UtcNow;
+            await _db.SaveChangesAsync(ct);
+
+            await tx.CommitAsync(ct);
+
+            _log.LogInformation(
+                "Data reset requested for {DeviceId}: {C} consumptions, {S} snapshots, {I} invoices (with {D} details) deleted",
+                deviceId, consumptions, snapshots, invoiceIds.Count, invoiceDetails);
+
+            return Ok(new { ok = true, deviceId, consumptions, snapshots, invoices = invoiceIds.Count });
+        });
     }
 }
 

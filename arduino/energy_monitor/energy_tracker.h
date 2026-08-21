@@ -6,6 +6,11 @@
 #include <math.h>
 #include "global.h"
 
+// If the NVS _snt baseline is more than this far behind the NVS _cur at boot,
+// the persisted baselines regressed (observed after OTA reflashes). Rebase
+// _snt = _cur so the first publish can't report the meter's whole lifetime.
+#define SNT_BOOT_REBASE_MAX 10.0f
+
 class EnergyTracker {
 public:
     void begin() {
@@ -26,6 +31,24 @@ public:
         _lastYear   = p.getInt("lY", 0);
         _nvsWearCnt = p.getULong("wear", 0);
         p.end();
+
+        // A healthy boot always has _snt == _cur: onSuccess() writes both near-synchronously.
+        // If _snt is implausibly far behind _cur, the NVS baselines regressed (e.g. after an
+        // OTA reflash). Without this guard the first publish would report the meter's whole
+        // lifetime (130-250 kWh) as a single delta. Rebase so only consumption since the last
+        // saved _cur is reported.
+        bool rebased = false;
+        for (int i = 0; i < 3; i++) {
+            if (_init[i] && _cur[i] > 0 && (_cur[i] - _snt[i] > SNT_BOOT_REBASE_MAX)) {
+                LOGF("[TRACKER] Phase %c: NVS _snt stale (%.3f kWh behind _cur) - rebase _snt=_cur\n",
+                     'A' + i, _cur[i] - _snt[i]);
+                _snt[i] = _cur[i];
+                _dirtySnt[i] = true;
+                rebased = true;
+            }
+        }
+        if (rebased) _save();
+
         for (int i = 0; i < 3; i++) _firstUpdate[i] = true;
         LOGF("[TRACKER] loaded from NVS (wear count: %lu)\n", _nvsWearCnt);
         _checkNvsWear();
@@ -52,10 +75,18 @@ public:
         double adj = val;
         if (val < _cur[phase] - 0.001) {
             double drop = _cur[phase] - val;
-            if (drop > PZEM_ENERGY_MAX * 0.5)
-                adj = val + PZEM_ENERGY_MAX;
-            else
-                return false;
+            if (drop > PZEM_ENERGY_MAX * 0.5) {
+                // Huge drop with a CRC-valid frame = meter energy reset or module
+                // swap. Rebase to the new value instead of faking a rollover.
+                LOGF("[TRACKER] Phase %c: energy reset (drop=%.3f), rebase\n", 'A' + phase, drop);
+                _cur[phase] = val;
+                _dirtyCur[phase] = true;
+                _rolloverCheck();
+                _save();
+                return true;
+            }
+            // Small backwards tick = PZEM noise, ignore
+            return false;
         }
 
         // first update after boot: accept any valid value (catch up after power loss)
@@ -70,8 +101,16 @@ public:
 
         double d = adj - _cur[phase];
         if (d > MAX_ENERGY_DELTA) {
-            LOGF("[TRACKER] Phase %c: rejected delta=%.3f\n", 'A' + phase, d);
-            return false;
+            // Large forward jump: the meter kept counting while we could not read
+            // it (sensor offline, module reboot). The frame passed CRC, so the
+            // value is authentic — accept as catch-up instead of rejecting,
+            // otherwise this phase stays stuck below the true reading forever.
+            LOGF("[TRACKER] Phase %c: catch-up rebase +%.3f\n", 'A' + phase, d);
+            _cur[phase] = adj;
+            _dirtyCur[phase] = true;
+            _rolloverCheck();
+            _save();
+            return true;
         }
 
         _cur[phase] = adj;
@@ -176,6 +215,8 @@ private:
     bool _dirtyMonth    = false;
     bool _dirtyYear     = false;
     unsigned long _nvsWearCnt = 0;
+    unsigned long _nvsFailCnt = 0;
+    unsigned long _lastWarn = 0;
 
     static double _period(double cur, double start) {
         double v = cur - start;
@@ -232,26 +273,35 @@ private:
         Preferences p;
         p.begin("energy", false);
         bool wrote = false;
+        // ROOT-CAUSE FIX: Preferences returns 0 on write failure (nvs_set_blob /
+        // nvs_commit fail, e.g. partition full / wear). The old code ignored the
+        // return value and cleared the dirty flag anyway, so a failed _snt write
+        // silently left the persisted baseline stale — after the next OTA/reboot
+        // the first publish reported the meter's whole lifetime. Now failed writes
+        // KEEP the dirty flag and are retried on the next _save().
         for (int i = 0; i < 3; i++) {
-            if (_dirtyCur[i])  { p.putDouble(("c" + String(i)).c_str(),  _cur[i]);  _dirtyCur[i] = false; wrote = true; }
-            if (_dirtySnt[i])  { p.putDouble(("s" + String(i)).c_str(),  _snt[i]);  _dirtySnt[i] = false; wrote = true; }
-            if (_dirtyInit[i]) { p.putBool(("f" + String(i)).c_str(),   _init[i]); _dirtyInit[i] = false; wrote = true; }
-            if (_dirtyD0[i])   { p.putDouble(("d0" + String(i)).c_str(), _d0[i]);   _dirtyD0[i] = false; wrote = true; }
-            if (_dirtyM0[i])   { p.putDouble(("m0" + String(i)).c_str(), _m0[i]);   _dirtyM0[i] = false; wrote = true; }
-            if (_dirtyY0[i])   { p.putDouble(("y0" + String(i)).c_str(), _y0[i]);   _dirtyY0[i] = false; wrote = true; }
-            if (_dirtyPkA[i])  { p.putFloat(("pA" + String(i)).c_str(),  _pkA[i]);  _dirtyPkA[i] = false; wrote = true; }
-            if (_dirtyPkW[i])  { p.putFloat(("pW" + String(i)).c_str(),  _pkW[i]);  _dirtyPkW[i] = false; wrote = true; }
+            if (_dirtyCur[i])  { if (p.putDouble(("c" + String(i)).c_str(),  _cur[i]))  { _dirtyCur[i]  = false; wrote = true; } else _nvsFailCnt++; }
+            if (_dirtySnt[i])  { if (p.putDouble(("s" + String(i)).c_str(),  _snt[i]))  { _dirtySnt[i]  = false; wrote = true; } else _nvsFailCnt++; }
+            if (_dirtyInit[i]) { if (p.putBool(("f" + String(i)).c_str(),   _init[i])) { _dirtyInit[i] = false; wrote = true; } else _nvsFailCnt++; }
+            if (_dirtyD0[i])   { if (p.putDouble(("d0" + String(i)).c_str(), _d0[i]))   { _dirtyD0[i]   = false; wrote = true; } else _nvsFailCnt++; }
+            if (_dirtyM0[i])   { if (p.putDouble(("m0" + String(i)).c_str(), _m0[i]))   { _dirtyM0[i]   = false; wrote = true; } else _nvsFailCnt++; }
+            if (_dirtyY0[i])   { if (p.putDouble(("y0" + String(i)).c_str(), _y0[i]))   { _dirtyY0[i]   = false; wrote = true; } else _nvsFailCnt++; }
+            if (_dirtyPkA[i])  { if (p.putFloat(("pA" + String(i)).c_str(),  _pkA[i]))  { _dirtyPkA[i]  = false; wrote = true; } else _nvsFailCnt++; }
+            if (_dirtyPkW[i])  { if (p.putFloat(("pW" + String(i)).c_str(),  _pkW[i]))  { _dirtyPkW[i]  = false; wrote = true; } else _nvsFailCnt++; }
         }
-        if (_dirtyDay)   { p.putInt("lD", _lastDay);   _dirtyDay = false; wrote = true; }
-        if (_dirtyMonth) { p.putInt("lM", _lastMonth); _dirtyMonth = false; wrote = true; }
-        if (_dirtyYear)  { p.putInt("lY", _lastYear);  _dirtyYear = false; wrote = true; }
+        if (_dirtyDay)   { if (p.putInt("lD", _lastDay))   { _dirtyDay   = false; wrote = true; } else _nvsFailCnt++; }
+        if (_dirtyMonth) { if (p.putInt("lM", _lastMonth)) { _dirtyMonth = false; wrote = true; } else _nvsFailCnt++; }
+        if (_dirtyYear)  { if (p.putInt("lY", _lastYear))  { _dirtyYear  = false; wrote = true; } else _nvsFailCnt++; }
         if (wrote) {
             _nvsWearCnt++;
-            p.putULong("wear", _nvsWearCnt);
-            _checkNvsWear();
+            if (p.putULong("wear", _nvsWearCnt)) _checkNvsWear();
         }
         p.end();
         _lastSave = millis();
+        if (_nvsFailCnt > 0 && millis() - _lastWarn > 60000) {
+            _lastWarn = millis();
+            LOGF("[TRACKER] *** NVS write failures: %lu total (retrying) ***\n", _nvsFailCnt);
+        }
     }
 
     void _checkNvsWear() {

@@ -17,5 +17,7 @@ public class DeviceInfo
     public bool PhaseBConnected { get; set; } = true;
     public bool PhaseCConnected { get; set; } = true;
     public int PhaseCount { get; set; } = 3;
+    public bool ResetPending { get; set; }
+    public DateTime? ResetRequestedAt { get; set; }
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
 }

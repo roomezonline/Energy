@@ -18,7 +18,7 @@
 
 class TempSensor {
 public:
-    TempSensor() : _ds(&_oneWire) {}
+    TempSensor() : _oneWire(DS18B20_PIN), _ds(&_oneWire) {}
 
     void begin() {
         if (!g_useExternalTemp) {
@@ -49,6 +49,7 @@ private:
     OneWire _oneWire;
     DallasTemperature _ds;
     bool _sensorFound = false;
+    unsigned long _lastProbe = 0;
     float _lastValid = NAN;
 
     float _readInternal() {
@@ -70,7 +71,16 @@ private:
     }
 
     float _readExternal() {
-        if (!_sensorFound) return 0;
+        if (!_sensorFound) {
+            // Re-probe every 5s — sensor may have been plugged in after boot
+            if (millis() - _lastProbe >= 5000) {
+                _lastProbe = millis();
+                _ds.begin();
+                _sensorFound = _ds.getDeviceCount() > 0;
+                if (_sensorFound) _ds.setResolution(DS18B20_RES_BITS);
+            }
+            return 0;
+        }
 
         float sum = 0;
         int valid = 0;

@@ -34,6 +34,8 @@ bool              _wifiWasConnected = false;
 bool              _lastOverheat = false;
 bool              _lastHttpOk = false;
 unsigned long     _blueBlinkUntil = 0;
+bool              _resetExecuted = false;   // one-shot: don't re-run the server reset
+bool              _resetAckPending = false; // keep acking until the server clears the flag
 
 
 String          g_persianTime      = "";
@@ -363,6 +365,7 @@ void loop() {
         _liveData.phaseA.delta = energyTracker.delta(0);
         _liveData.phaseB.delta = energyTracker.delta(1);
         _liveData.phaseC.delta = energyTracker.delta(2);
+        _liveData.resetAck = _resetAckPending;
 
         String json = _liveData.toJson();
 
@@ -376,8 +379,22 @@ void loop() {
 
         if (ok) {
             energyTracker.onSuccess();
-            if (responseBody.length() > 0)
+            if (responseBody.length() > 0) {
+                // One-shot data-reset handshake: execute exactly once when the server
+                // sends resetData:true, then ack until the server clears the flag.
+                bool resetCmd = configManager.isResetDataPending(responseBody);
                 configManager.parseAndApply(responseBody);
+                if (resetCmd) {
+                    if (!_resetExecuted) {
+                        _resetExecuted = true;
+                        energyTracker.reset();
+                        LOGF("[MAIN] *** Server-requested energy data reset executed ***\n");
+                    }
+                    _resetAckPending = true;
+                } else {
+                    _resetAckPending = false;
+                }
+            }
         }
     }
 }

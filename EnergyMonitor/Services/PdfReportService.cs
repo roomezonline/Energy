@@ -54,7 +54,7 @@ public class PdfReportService : IPdfReportService
                         // Right (first item in RTL row): Logo
                         row.AutoItem().AlignRight().Column(c =>
                         {
-                            c.Item().Text("انرژی‌کال").Bold().FontSize(22).FontColor("#fff");
+                            c.Item().Text("پایشگر").Bold().FontSize(22).FontColor("#fff");
                             c.Item().PaddingTop(2).Text("سامانه پایش هوشمند انرژی").FontSize(9).FontColor("#94a3b8");
                         });
                         // Center: Title + date/duration in two columns
@@ -302,12 +302,12 @@ public class PdfReportService : IPdfReportService
                 {
                     ft.Item().PaddingTop(8).BorderTop(1).BorderColor("#e2e8f0").Row(fr =>
                     {
-                        fr.RelativeItem().AlignRight().Text("صادر شده توسط سامانه انرژی‌کال").FontSize(8).FontColor("#94a3b8");
+                        fr.RelativeItem().AlignRight().Text("صادر شده توسط سامانه پایشگر").FontSize(8).FontColor("#94a3b8");
                         fr.RelativeItem().AlignLeft().Text(ToPersian(DateTime.Now.ToString("yyyy/MM/dd HH:mm"))).FontSize(8).FontColor("#94a3b8");
                     });
                     ft.Item().PaddingTop(3).Background("#1e293b").Padding(8).Row(fr =>
                     {
-                        fr.RelativeItem().AlignRight().Text("EnergyCal — سامانه پایش هوشمند مصرف انرژی").FontSize(7).FontColor("#94a3b8");
+                        fr.RelativeItem().AlignRight().Text("پایشگر — سامانه پایش هوشمند مصرف انرژی").FontSize(7).FontColor("#94a3b8");
                         fr.RelativeItem().AlignLeft().Text(r.CenterName).FontSize(7).FontColor("#64748b");
                     });
                 });
