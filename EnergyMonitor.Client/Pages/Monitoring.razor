@@ -1114,7 +1114,10 @@
                     _selectedCenterId = _centers[0].Id;
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[Monitoring] LoadCenters failed: {ex.Message}");
+        }
     }
 
     private async Task LoadDevices(bool selectedFirst = false)
@@ -1143,8 +1146,12 @@
         catch { }
     }
 
+    private bool _loadingInProgress;
+
     private async Task LoadData()
     {
+        if (_loadingInProgress) return;
+        _loadingInProgress = true;
         _isLoading = true;
         StateHasChanged();
         try
@@ -1176,6 +1183,7 @@
         finally
         {
             _isLoading = false;
+            _loadingInProgress = false;
             StateHasChanged();
         }
     }

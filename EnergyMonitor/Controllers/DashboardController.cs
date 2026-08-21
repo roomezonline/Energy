@@ -51,18 +51,21 @@ public class DashboardController : ControllerBase
         // Persian (Jalali) month start — NOT the Gregorian month boundary
         var monthStart = JalaliDateTimeHelper.PersianMonthStartUtc(nowUtc);
 
-        // Consumption from EnergyConsumptions — sanitized SUM
-        decimal SanitizeSum(decimal val) => val < 0 || val > 5000 ? 0 : val;
+        // Consumption from EnergyConsumptions — use server-side SUM for performance
+        // (was loading 100K+ rows into memory with ToListAsync then Summing in C#)
+        var todayKWh = await db.EnergyConsumptions
+            .Where(c => c.DeviceId == deviceId && c.Timestamp >= todayStart
+                     && c.DeltaA >= 0 && c.DeltaA <= 5000
+                     && c.DeltaB >= 0 && c.DeltaB <= 5000
+                     && c.DeltaC >= 0 && c.DeltaC <= 5000)
+            .SumAsync(c => c.DeltaA + c.DeltaB + c.DeltaC);
 
-        var todayConsumptions = await db.EnergyConsumptions
-            .Where(c => c.DeviceId == deviceId && c.Timestamp >= todayStart)
-            .ToListAsync();
-        var todayKWh = todayConsumptions.Sum(c => SanitizeSum(c.DeltaA) + SanitizeSum(c.DeltaB) + SanitizeSum(c.DeltaC));
-
-        var monthConsumptions = await db.EnergyConsumptions
-            .Where(c => c.DeviceId == deviceId && c.Timestamp >= monthStart)
-            .ToListAsync();
-        var monthKWh = monthConsumptions.Sum(c => SanitizeSum(c.DeltaA) + SanitizeSum(c.DeltaB) + SanitizeSum(c.DeltaC));
+        var monthKWh = await db.EnergyConsumptions
+            .Where(c => c.DeviceId == deviceId && c.Timestamp >= monthStart
+                     && c.DeltaA >= 0 && c.DeltaA <= 5000
+                     && c.DeltaB >= 0 && c.DeltaB <= 5000
+                     && c.DeltaC >= 0 && c.DeltaC <= 5000)
+            .SumAsync(c => c.DeltaA + c.DeltaB + c.DeltaC);
 
         // Peaks from EnergyConsumptions
         var todayPeak = await db.EnergyConsumptions.Where(e => e.DeviceId == deviceId && e.Timestamp >= todayStart)

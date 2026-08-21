@@ -6,7 +6,7 @@
 #include "rtc_manager.h"
 
 
-#define CURRENT_VERSION "7.0"
+#define CURRENT_VERSION "8.0"
 
 // ============================================================
 //  Pins
