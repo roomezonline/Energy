@@ -22,12 +22,26 @@ public:
         _freqMaxThreshold = _prefs.getFloat("fMaxThresh", 50.5);
         _highPowerThreshold = _prefs.getFloat("hpThresh", 5000.0);
         _temperatureThreshold = _prefs.getFloat("tempThresh", 40.0);
+        _apiKey = _prefs.getString("apiKey", "");
+        if (_apiKey.length() > 0 && !isValidApiKeyString(_apiKey)) {
+            // A key written by an older firmware (or garbage in NVS) would be injected
+            // into an HTTP header. Drop it rather than send a malformed request forever.
+            LOGF("[CONFIG] Stored API key rejected (len=%d, invalid chars) — cleared\n",
+                 _apiKey.length());
+            _apiKey = "";
+            _prefs.remove("apiKey");
+        }
 
         LOGF("[CONFIG] loaded from NVS (localMode=%d, publishMs=%d)\n",
             _localMode, _publishIntervalMs);
     }
 
     void parseAndApply(const String& json) {
+        // Time sync must ALWAYS run — even in local mode. Local mode only means
+        // "ignore server thresholds"; the clock is not a threshold. Without this,
+        // a battery-less device whose RTC was lost could never recover its clock.
+        _syncTimeFromServer(json);
+
         if (_localMode) {
             LOGD("[CONFIG] Local mode ON — ignoring server config");
             return;
@@ -80,21 +94,8 @@ public:
             LOGF("[CONFIG] Persian time NOT found (found=%d, len=%d)\n", ptFound, ptStr.length());
         }
 
-        // Extract server time from response and sync DS3231 RTC
-        bool stFound;
-        String stStr = _extractStr(json, "\"serverTime\":\"", stFound);
-        if (stFound && stStr.length() >= 19) {
-            int y, M, d, h, m, s;
-            if (sscanf(stStr.c_str(), "%d-%d-%dT%d:%d:%d", &y, &M, &d, &h, &m, &s) == 6) {
-                rtcManager.syncFromServer(y, M, d, h, m, s);
-                LOGF("[CONFIG] Server time synced: %s → %04d-%02d-%02dT%02d:%02d:%02d\n",
-                    stStr.c_str(), y, M, d, h, m, s);
-            } else {
-                LOGF("[CONFIG] sscanf FAILED for serverTime: '%s' (len=%d)\n", stStr.c_str(), stStr.length());
-            }
-        } else {
-            LOGF("[CONFIG] serverTime NOT extracted (found=%d, len=%d)\n", stFound, stStr.length());
-        }
+        // (serverTime is applied at the top of parseAndApply, before the
+        // local-mode guard, so it is always honoured.)
 
         if (_publishIntervalMs < 1000) { _publishIntervalMs = PUBLISH_INTERVAL_MS; _configDirty = true; }
         if (_configDirty) {
@@ -116,6 +117,30 @@ public:
 
         iv = _extractInt(json, "\"phaseCount\":", found);
         if (found && iv >= 1 && iv <= 3 && iv != _phaseCount) { _phaseCount = iv; _configDirty = true; }
+
+        // Per-device API key. Only replaced when a non-empty value is supplied, so
+        // saving the settings form without retyping the key does not erase it.
+        {
+            bool kFound;
+            String kVal = _extractStr(json, "\"apiKey\":\"", kFound);
+            if (kFound && kVal.length() > 0) {
+                if (!isValidApiKeyString(kVal)) {
+                    // Never store a key that would corrupt the HTTP header. The UI keeps
+                    // showing "no key" so the operator retries with a correct value.
+                    LOGF("[CONFIG] API key rejected (len=%d): invalid characters or length\n",
+                         kVal.length());
+                } else if (kVal != _apiKey) {
+                    _apiKey = kVal;
+                    _configDirty = true;
+                }
+            }
+            bool cFound;
+            int cVal = _extractInt(json, "\"clearApiKey\":", cFound);
+            if (cFound && cVal != 0 && _apiKey.length() > 0) {
+                _apiKey = "";
+                _configDirty = true;
+            }
+        }
 
         float fv;
         fv = _extractFloat(json, "\"overVoltage\":", found);
@@ -159,13 +184,24 @@ public:
             }
         }
 
-        // Calibration values (applied to the now-active type)
+        // Calibration values (applied to the now-active type).
+        // Reject factors outside the physically plausible range so a malformed
+        // local POST can never zero out or explode billing.
+        auto validFactor = [](float v) { return v > 0.1f && v < 10.0f; };
         float cfv;
-        cfv = _extractFloat(json, "\"calCurrent\":", found); if (found && cfv != g_cal.current) { g_cal.current = cfv; _calDirty = true; }
-        cfv = _extractFloat(json, "\"calPower\":", found);   if (found && cfv != g_cal.power) { g_cal.power = cfv; _calDirty = true; }
-        cfv = _extractFloat(json, "\"calPf\":", found);      if (found && cfv != g_cal.pf) { g_cal.pf = cfv; _calDirty = true; }
-        cfv = _extractFloat(json, "\"calEnergy\":", found);  if (found && cfv != g_cal.energy) { g_cal.energy = cfv; _calDirty = true; }
-        cfv = _extractFloat(json, "\"calOffset\":", found);  if (found && cfv != g_cal.offset) { g_cal.offset = cfv; _calDirty = true; }
+        cfv = _extractFloat(json, "\"calCurrent\":", found); if (found && validFactor(cfv) && cfv != g_cal.current) { g_cal.current = cfv; _calDirty = true; }
+        cfv = _extractFloat(json, "\"calPower\":", found);
+        if (found && validFactor(cfv) && cfv != g_cal.power) {
+            g_cal.power = cfv;
+            // Energy is the integral of the same power measurement. If the caller
+            // did not send a separate energy factor, keep the two in lockstep.
+            bool eFound; float eVal = _extractFloat(json, "\"calEnergy\":", eFound);
+            if (!eFound && validFactor(cfv)) g_cal.energy = cfv;
+            _calDirty = true;
+        }
+        cfv = _extractFloat(json, "\"calPf\":", found);      if (found && validFactor(cfv) && cfv != g_cal.pf) { g_cal.pf = cfv; _calDirty = true; }
+        cfv = _extractFloat(json, "\"calEnergy\":", found);  if (found && validFactor(cfv) && cfv != g_cal.energy) { g_cal.energy = cfv; _calDirty = true; }
+        cfv = _extractFloat(json, "\"calOffset\":", found);  if (found && cfv > -1000.0f && cfv < 1000.0f && cfv != g_cal.offset) { g_cal.offset = cfv; _calDirty = true; }
         // calEnabled toggle (also sent alone by saveCalOnly, or bundled in saveCalCfg)
         {
             bool ceFound;
@@ -206,6 +242,7 @@ public:
         j += ",\"serverReachable\":" + String(_serverReachable ? "true" : "false");
         j += ",\"sensorType\":" + String((int)g_sensorType);
         j += ",\"calEnabled\":" + String(g_calEnabled ? "true" : "false");
+        j += ",\"apiKeySet\":" + String(_apiKey.length() > 0 ? "true" : "false");
         j += ",\"cal\":{";
         j += "\"current\":" + String(g_cal.current, 4);
         j += ",\"power\":" + String(g_cal.power, 4);
@@ -229,6 +266,7 @@ public:
     float getHighPowerThreshold() const { return _highPowerThreshold; }
     float getTemperatureThreshold() const { return _temperatureThreshold; }
     bool getLocalMode() const { return _localMode; }
+    String getApiKey() const { return _apiKey; }
     void setServerReachable(bool r) { _serverReachable = r; }
     bool isServerReachable() const { return _serverReachable; }
 
@@ -257,14 +295,23 @@ public:
         float clampCur = _prefs.getFloat("cal_cur", 2.05f);
         float clampPwr = _prefs.getFloat("cal_pwr", 2.10f);
         float clampPf  = _prefs.getFloat("cal_pf",  1.02f);
-        float clampEnr = _prefs.getFloat("cal_enr", 1.08f);
+        // Energy and power come from the SAME PZEM voltage/current measurement,
+        // so they must share one scale factor. If the energy key was never
+        // explicitly stored, follow the power factor. (The old 1.08 default next
+        // to a 2.10 power default made billed kWh ~half of displayed kW·h.)
+        // A value the user actually saved is always honoured.
+        float clampEnr = _prefs.isKey("cal_enr")
+            ? _prefs.getFloat("cal_enr", clampPwr)
+            : clampPwr;
         float clampOff = _prefs.getFloat("cal_off", 0.0f);
 
         // Load ring calibration
         float ringCur = _prefs.getFloat("ring_cal_cur", 1.0f);
         float ringPwr = _prefs.getFloat("ring_cal_pwr", 1.0f);
         float ringPf  = _prefs.getFloat("ring_cal_pf",  1.0f);
-        float ringEnr = _prefs.getFloat("ring_cal_enr", 1.0f);
+        float ringEnr = _prefs.isKey("ring_cal_enr")
+            ? _prefs.getFloat("ring_cal_enr", ringPwr)
+            : ringPwr;
         float ringOff = _prefs.getFloat("ring_cal_off", 0.0f);
 
         // Set active calibration based on sensor type
@@ -279,6 +326,7 @@ public:
         g_calEnabled  = _prefs.getUChar("calEnabled", 1);  // default: ON
         LOGF("[CONFIG] Loaded calibration (sensor=%d): cur=%.2f pwr=%.2f pf=%.2f enr=%.2f off=%.3f enabled=%d\n",
              g_sensorType, g_cal.current, g_cal.power, g_cal.pf, g_cal.energy, g_cal.offset, g_calEnabled);
+        _warnIfCalibrationInconsistent();
     }
 
     void saveCalibration() {
@@ -305,8 +353,28 @@ private:
     float _freqMaxThreshold = 50.5;
     float _highPowerThreshold = 5000.0;
     float _temperatureThreshold = 40.0;
+    String _apiKey;
 
     Preferences _prefs;
+
+    // Parse the UTC "serverTime" field from any server response and discipline
+    // both the DS3231 and the ESP32 software clock. Called on every successful
+    // publish, before the local-mode guard, so the clock can never be stranded.
+    void _syncTimeFromServer(const String& json) {
+        bool stFound;
+        String stStr = _extractStr(json, "\"serverTime\":\"", stFound);
+        if (!stFound || stStr.length() < 19) {
+            LOGD("[CONFIG] No serverTime in response — clock unchanged");
+            return;
+        }
+
+        int y = 0, M = 0, d = 0, h = 0, m = 0, s = 0;
+        if (sscanf(stStr.c_str(), "%d-%d-%dT%d:%d:%d", &y, &M, &d, &h, &m, &s) != 6) {
+            LOGF("[CONFIG] Cannot parse serverTime '%s'\n", stStr.c_str());
+            return;
+        }
+        rtcManager.syncFromServer(y, M, d, h, m, s);
+    }
 
     void _saveToNvs() {
         _prefs.putUChar("localMode", (uint8_t)_localMode);
@@ -321,6 +389,7 @@ private:
         _prefs.putFloat("fMaxThresh", _freqMaxThreshold);
         _prefs.putFloat("hpThresh", _highPowerThreshold);
         _prefs.putFloat("tempThresh", _temperatureThreshold);
+        _prefs.putString("apiKey", _apiKey);
     }
 
     void _saveCalForType(SensorType t) {
@@ -344,14 +413,30 @@ private:
             g_cal.current = _prefs.getFloat("ring_cal_cur", 1.0f);
             g_cal.power   = _prefs.getFloat("ring_cal_pwr", 1.0f);
             g_cal.pf      = _prefs.getFloat("ring_cal_pf",  1.0f);
-            g_cal.energy  = _prefs.getFloat("ring_cal_enr", 1.0f);
+            g_cal.energy  = _prefs.isKey("ring_cal_enr")
+                ? _prefs.getFloat("ring_cal_enr", g_cal.power) : g_cal.power;
             g_cal.offset  = _prefs.getFloat("ring_cal_off", 0.0f);
         } else {
             g_cal.current = _prefs.getFloat("cal_cur", 2.05f);
             g_cal.power   = _prefs.getFloat("cal_pwr", 2.10f);
             g_cal.pf      = _prefs.getFloat("cal_pf",  1.02f);
-            g_cal.energy  = _prefs.getFloat("cal_enr", 1.08f);
+            g_cal.energy  = _prefs.isKey("cal_enr")
+                ? _prefs.getFloat("cal_enr", g_cal.power) : g_cal.power;
             g_cal.offset  = _prefs.getFloat("cal_off", 0.0f);
+        }
+        _warnIfCalibrationInconsistent();
+    }
+
+    // Energy (billed) and power (displayed) are derived from the same PZEM
+    // measurement. Divergent factors silently make the invoice disagree with
+    // the instantaneous readings, so make it impossible to miss in the log.
+    void _warnIfCalibrationInconsistent() {
+        if (g_cal.power <= 0 || g_cal.energy <= 0) return;
+        const float ratio = g_cal.energy / g_cal.power;
+        if (ratio < 0.97f || ratio > 1.03f) {
+            LOGF("[CAL] *** WARNING: energy factor %.3f != power factor %.3f (ratio %.3f) ***\n",
+                 g_cal.energy, g_cal.power, ratio);
+            LOGF("[CAL] *** Billed kWh and displayed kW disagree. Recalibrate both with a reference meter. ***\n");
         }
     }
 

@@ -1,0 +1,73 @@
+name: ci
+
+on:
+  push:
+    branches: [main, master, "fix/**"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      run_sql_tests:
+        description: "Run the opt-in SQL Server integration test"
+        type: boolean
+        default: false
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    name: Build and unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Restore
+        run: dotnet restore EnergyMonitor.sln
+
+      - name: Build
+        run: dotnet build EnergyMonitor.sln -c Release --no-restore
+
+      # The suite is database-free: EF InMemory only. 190 tests, ~1 s.
+      - name: Test
+        run: dotnet test EnergyMonitor.Tests/EnergyMonitor.Tests.csproj -c Release --no-build --logger "console;verbosity=normal"
+
+  sql-integration:
+    name: Retention prune on real SQL Server (opt-in)
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_sql_tests }}
+    runs-on: ubuntu-latest
+    services:
+      sql:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: "Y"
+          MSSQL_SA_PASSWORD: "EnergyCal!Test123"
+        ports:
+          - 1433:1433
+        options: >-
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P 'EnergyCal!Test123' -C -Q 'SELECT 1'"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      # The test creates and drops its own uniquely named scratch database.
+      ENERGYCAL_TEST_SQL: "Server=localhost,1433;User Id=sa;Password=EnergyCal!Test123;TrustServerCertificate=True"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Restore
+        run: dotnet restore EnergyMonitor.sln
+
+      - name: Build
+        run: dotnet build EnergyMonitor.sln -c Release --no-restore
+
+      - name: Retention integration test
+        run: dotnet test EnergyMonitor.Tests/EnergyMonitor.Tests.csproj -c Release --no-build --filter "Category=Sql" --logger "console;verbosity=normal"

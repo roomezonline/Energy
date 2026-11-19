@@ -609,6 +609,13 @@ c += ".temp-bar.alert b{color:#b71c1c}";
         h += "\n<div class=cfg-toast id=calToast></div>";
         h += "\n</div>";
 
+        // Server security (per-device API key)
+        h += "\n<div class=cfg-grp>";
+        h += "\n<div class=cfg-grp-hd>🔐 Server Security</div>";
+        h += "\n<div class=cfg-fld><label>Device API Key</label><input type=password id=cfgApiKey class=cfgIn placeholder='paste key from server' autocomplete=off><span class=unit></span></div>";
+        h += "\n<div id=apiKeyState style='font-size:12px;color:#8e8e93;margin:4px 0 8px'>—</div>";
+        h += "\n</div>";
+
         // Save button (thresholds only)
         h += "\n<button class=cfg-save id=cfgSave onclick=saveLocalCfg()>💾 Save Local Settings</button>";
         h += "\n<div class=cfg-toast id=cfgToast></div>";
@@ -697,10 +704,15 @@ c += ".temp-bar.alert b{color:#b71c1c}";
         j += "\n\nif(d.sensorType!==undefined)$i('sensorType').value=d.sensorType;";
         j += "\n\nif(d.calEnabled!==undefined && Date.now()-_lastToggle>2000)$i('calEnabled').checked=d.calEnabled;";
 
+        // API key: never echo the secret back; only show whether it is set.
+        j += "\n\nvar aks=$i('apiKeyState');";
+        j += "\n\nif(aks){aks.textContent=d.apiKeySet?'✓ API key is set':'⚠ No API key — server will reject this device';aks.style.color=d.apiKeySet?'#34c759':'#ff3b30'}";
+
         j += "\n\nfor(var i=0;i<fields.length;i++){";
         j += "\n\nvar el=$i(fields[i][0]);";
         j += "\n\nif(el){el.value=fields[i][1];el.disabled=!lm}";
         j += "\n\n}";
+        j += "\n\nvar ak=$i('cfgApiKey');if(ak)ak.disabled=false;";
 
         // Save button
         j += "\n\n$i('cfgSave').className='cfg-save'+(lm?' show':'')";
@@ -712,6 +724,7 @@ c += ".temp-bar.alert b{color:#b71c1c}";
         j += "\n\nvar lm=$i('localModeChk').checked;";
         j += "\n\nvar inputs=document.querySelectorAll('.cfgIn');";
         j += "\n\nfor(var i=0;i<inputs.length;i++)inputs[i].disabled=!lm;";
+        j += "\n\nvar ak=$i('cfgApiKey');if(ak)ak.disabled=false;";
         j += "\n\n$i('cfgSave').className='cfg-save'+(lm?' show':'');";
         j += "\n\nsaveLocalModeOnly(lm)";
         j += "\n\n}";
@@ -746,7 +759,7 @@ c += ".temp-bar.alert b{color:#b71c1c}";
         j += "\n\n$i('calOff').value=0;";
         j += "\n\n}else{";
         j += "\n\n$i('calCur').value=2.05;$i('calPwr').value=2.10;";
-        j += "\n\n$i('calPf').value=1.02;$i('calEnr').value=1.08;";
+        j += "\n\n$i('calPf').value=1.02;$i('calEnr').value=2.10;";
         j += "\n\n$i('calOff').value=0;";
         j += "\n\n}";
         j += "\n\n}";
@@ -775,7 +788,7 @@ c += ".temp-bar.alert b{color:#b71c1c}";
         j += "\n\nd.calCurrent=parseFloat($i('calCur').value)||2.05;";
         j += "\n\nd.calPower=parseFloat($i('calPwr').value)||2.10;";
         j += "\n\nd.calPf=parseFloat($i('calPf').value)||1.02;";
-        j += "\n\nd.calEnergy=parseFloat($i('calEnr').value)||1.08;";
+        j += "\n\nd.calEnergy=parseFloat($i('calEnr').value)||2.10;";
         j += "\n\nd.calOffset=parseFloat($i('calOff').value)||0;";
         j += "\n\nd.calEnabled=$i('calEnabled').checked;";
         j += "\n\nvar btn=$i('calSave');btn.disabled=true;btn.textContent='Saving...';";
@@ -811,6 +824,7 @@ c += ".temp-bar.alert b{color:#b71c1c}";
         j += "\n\nd.lowPF=parseFloat($i('cfgLowPF').value)||0.8;";
         j += "\n\nd.freqMin=parseFloat($i('cfgFMin').value)||49.5;";
         j += "\n\nd.freqMax=parseFloat($i('cfgFMax').value)||50.5;";
+        j += "\n\nvar ak=$i('cfgApiKey');if(ak&&ak.value)d.apiKey=ak.value.trim();";
 
         j += "\n\nvar btn=$i('cfgSave');btn.disabled=true;btn.textContent='Saving...';";
 

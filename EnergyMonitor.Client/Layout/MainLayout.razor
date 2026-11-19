@@ -165,11 +165,12 @@
                 new("🏢", "مراکز", "/centers")
             }),
         new("📟", "مدیریت دستگاه", "dev",
-            new string[] { "/device-groups", "/devices", "/config" },
+            new string[] { "/device-groups", "/devices", "/config", "/calibration" },
             new NavLink[] {
                 new("📁", "گروه دستگاه", "/device-groups"),
                 new("📟", "مدیریت دستگاه‌ها", "/devices"),
-                new("⚙", "تنظیمات دستگاه", "/config")
+                new("⚙", "تنظیمات دستگاه", "/config"),
+                new("🔐", "کالیبراسیون کنتور", "/calibration")
             }),
         new("🔔", "پایش و هشدار", "mon",
             new string[] { "/monitoring", "/alarms", "/reports", "/limits" },
@@ -194,8 +195,12 @@
     };
 
     private NavCategory _sysCategory => new("👥", "مدیریت سیستم", "sys",
-        new string[] { "/users" },
-        new NavLink[] { new("👥", "مدیریت کاربران", "/users") });
+        new string[] { "/users", "/integrity" },
+        new NavLink[]
+        {
+            new("👥", "مدیریت کاربران", "/users"),
+            new("🛡️", "صحت داده‌ها", "/integrity")
+        });
 
     protected override async Task OnInitializedAsync()
     {
@@ -231,7 +236,7 @@
             || uri.Contains("/alarms") || uri.Contains("/billing") || uri.Contains("/reports")
             || uri.Contains("/limits") || uri.Contains("/news") || uri.Contains("/sliders")
             || uri.Contains("/regions") || uri.Contains("/provinces") || uri.Contains("/cities")
-            || uri.Contains("/device-groups") || uri.Contains("/users");
+            || uri.Contains("/device-groups") || uri.Contains("/users") || uri.Contains("/calibration");
     }
 
     private void OnAuthStateChanged() => StateHasChanged();
@@ -249,6 +254,7 @@
     {
         var uri = Nav.Uri;
         if (uri.Contains("/users")) _pageTitle = "مدیریت کاربران";
+        else if (uri.Contains("/integrity")) _pageTitle = "صحت داده‌ها";
         else if (uri.Contains("/regions")) _pageTitle = "مناطق";
         else if (uri.Contains("/provinces")) _pageTitle = "استان‌ها";
         else if (uri.Contains("/cities")) _pageTitle = "شهرها";
@@ -258,6 +264,7 @@
         else if (uri.Contains("/billing/tariffs")) _pageTitle = "تعرفه‌ها";
         else if (uri.Contains("/billing")) _pageTitle = "صورتحساب";
         else if (uri.Contains("/centers")) _pageTitle = "مراکز";
+        else if (uri.Contains("/calibration")) _pageTitle = "کالیبراسیون کنتور";
         else if (uri.Contains("/devices")) _pageTitle = "دستگاه‌ها";
         else if (uri.Contains("/config")) _pageTitle = "تنظیمات";
         else if (uri.Contains("/alarms")) _pageTitle = "هشدارها";

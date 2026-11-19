@@ -3,6 +3,7 @@ namespace EnergyMonitor.Shared;
 public class BillingResultDto
 {
     public Guid CenterId { get; set; }
+    public string? DeviceId { get; set; }
     public Guid? TariffId { get; set; }
     public string CenterName { get; set; } = "";
     public string TariffName { get; set; } = "";
@@ -99,8 +100,20 @@ public class BillingResultDto
     public decimal TaxPercent { get; set; } = 9;
     public decimal TaxAmount { get; set; }
     public decimal GrandTotal { get; set; }
+    public decimal TollPercent { get; set; }
 
     public List<BillingPeriodDetail> PeriodDetails { get; set; } = new();
+
+    // Calibration / data-quality gate
+    public bool AllDevicesCalibrated { get; set; }
+    public List<string> UncalibratedDeviceIds { get; set; } = new();
+    public List<string> ExpiredCalibrationDeviceIds { get; set; } = new();
+    public List<string> Warnings { get; set; } = new();
+
+    // Period completeness gate (telemetry coverage, not calibration)
+    public bool AllDevicesComplete { get; set; }
+    public List<string> IncompleteDeviceIds { get; set; } = new();
+    public List<DeviceDataQualityDto> DataQuality { get; set; } = new();
 
     // Editable items for manual override
     public List<BillingResultItem> EditableItems { get; set; } = new();
@@ -123,6 +136,19 @@ public class PhasePeriodKWh
     public decimal MidPeak { get; set; }
     public decimal Peak { get; set; }
     public decimal Total => OffPeak + MidPeak + Peak;
+}
+
+public class DeviceDataQualityDto
+{
+    public string DeviceId { get; set; } = "";
+    public decimal PeriodHours { get; set; }
+    public decimal CoveredHours { get; set; }
+    public decimal CoveragePercent { get; set; }
+    public decimal MaxGapHours { get; set; }
+    public int MissingHours { get; set; }
+    public int SampleCount { get; set; }
+    public bool IsComplete { get; set; }
+    public List<string> Issues { get; set; } = new();
 }
 
 public class BillingPeriodDetail

@@ -15,7 +15,7 @@ public:
     void setLoopCallback(LoopCallback cb) { _loopCb = cb; }
 
     // POST data to API — returns true/false + response body for config parsing
-    bool postData(const String& deviceId, const String& jsonPayload, String& responseBody) {
+    bool postData(const String& deviceId, const String& jsonPayload, String& responseBody, const String& apiKey = "") {
         responseBody = "";
         // Parse URL into host + port + path
         String host, path;
@@ -66,6 +66,16 @@ public:
         request += "POST " + path + " HTTP/1.1\r\n";
         request += "Host: " + host + ":" + String(port) + "\r\n";
         request += "Content-Type: application/json\r\n";
+        if (apiKey.length() > 0) {
+            if (!isValidApiKeyString(apiKey)) {
+                // Defence in depth: config_manager already rejects such keys, but a
+                // CR/LF here would allow injecting extra request lines.
+                LOGD("[HTTP] ERROR: API key contains illegal characters — request aborted");
+                client.stop();
+                return false;
+            }
+            request += "X-Api-Key: " + apiKey + "\r\n";
+        }
         request += "Content-Length: " + String(jsonPayload.length()) + "\r\n";
         request += "Connection: close\r\n";
         request += "\r\n";

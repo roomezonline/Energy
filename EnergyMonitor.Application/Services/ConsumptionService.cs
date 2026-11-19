@@ -37,11 +37,13 @@ public class ConsumptionService : IConsumptionService
             .Select(d => new DailyConsumption
             {
                 DateUtc = d.Key,
-                PersianDate = d.Key.ToString("yyyy/MM/dd"),
-                KWhA = (decimal)Math.Round((double)d.Value.A, 4),
-                KWhB = (decimal)Math.Round((double)d.Value.B, 4),
-                KWhC = (decimal)Math.Round((double)d.Value.C, 4),
-                TotalKWh = (decimal)Math.Round((double)(d.Value.A + d.Value.B + d.Value.C), 4)
+                // d.Key is already an Iran-local date (Unspecified kind), so it is converted
+                // with the Persian calendar directly instead of emitting a Gregorian string.
+                PersianDate = $"{pc.GetYear(d.Key):D4}/{pc.GetMonth(d.Key):D2}/{pc.GetDayOfMonth(d.Key):D2}",
+                KWhA = Math.Round(d.Value.A, 4),
+                KWhB = Math.Round(d.Value.B, 4),
+                KWhC = Math.Round(d.Value.C, 4),
+                TotalKWh = Math.Round(d.Value.A + d.Value.B + d.Value.C, 4)
             })
             .ToList();
     }
@@ -77,7 +79,7 @@ public class ConsumptionService : IConsumptionService
                 Year = m.Key.Year,
                 Month = m.Key.Month,
                 PersianMonth = $"{m.Key.Year:D4}/{m.Key.Month:D2}",
-                TotalKWh = (decimal)Math.Round((double)m.Value, 4)
+                TotalKWh = Math.Round(m.Value, 4)
             })
             .ToList();
     }

@@ -1,3 +1,4 @@
+using EnergyMonitor.Application.Energy;
 using EnergyMonitor.Data;
 using EnergyMonitor.Services;
 using Microsoft.AspNetCore.Authorization;
@@ -27,16 +28,19 @@ public class DashboardController : ControllerBase
         var center = await _db.Centers.FindAsync(centerId);
         if (center is null) return NotFound();
 
-        var device = await _db.Devices
+        var devices = await _db.Devices
             .Where(d => d.CenterId == centerId && d.IsActive)
             .OrderBy(d => d.DisplayName)
-            .FirstOrDefaultAsync(ct);
+            .ToListAsync(ct);
+        var deviceIds = devices.Select(d => d.DeviceId).Distinct().ToList();
 
-        if (device is null)
+        if (devices.Count == 0)
             return Ok(new { center, devices = Array.Empty<object>(), alarms = Array.Empty<object>(), todayConsumption = new object[] { } });
 
+        var device = devices[0];
+
         var latest = await _db.EnergySnapshots
-            .Where(s => s.DeviceId == device.DeviceId)
+            .Where(s => deviceIds.Contains(s.DeviceId))
             .OrderByDescending(s => s.Timestamp)
             .FirstOrDefaultAsync(ct);
 
@@ -45,7 +49,10 @@ public class DashboardController : ControllerBase
         var todayUtc = TimeZoneInfo.ConvertTimeToUtc(iranNow.Date, iranTz);
 
         var todayKWh = await _db.EnergyConsumptions
-            .Where(c => c.DeviceId == device.DeviceId && c.Timestamp >= todayUtc)
+            .Where(c => deviceIds.Contains(c.DeviceId) && c.Timestamp >= todayUtc
+                        && c.DeltaA >= 0 && c.DeltaA <= EnergyDeltaEngine.MaxStoredRowKWh
+                        && c.DeltaB >= 0 && c.DeltaB <= EnergyDeltaEngine.MaxStoredRowKWh
+                        && c.DeltaC >= 0 && c.DeltaC <= EnergyDeltaEngine.MaxStoredRowKWh)
             .SumAsync(c => c.DeltaA + c.DeltaB + c.DeltaC, ct);
 
         var alarms = await _db.AlarmLogs
@@ -57,7 +64,7 @@ public class DashboardController : ControllerBase
         return Ok(new
         {
             center,
-            devices = new[] { device },
+            devices,
             latestSnapshot = latest,
             todayConsumption = new[] { new { totalKWh = Math.Round(todayKWh, 4) } },
             alarms
@@ -71,16 +78,17 @@ public class DashboardController : ControllerBase
         var center = await _db.Centers.FindAsync(centerId);
         if (center is null) return NotFound();
 
-        var device = await _db.Devices
+        var devices = await _db.Devices
             .Where(d => d.CenterId == centerId && d.IsActive)
             .OrderBy(d => d.DisplayName)
-            .FirstOrDefaultAsync(ct);
+            .ToListAsync(ct);
+        var deviceIds = devices.Select(d => d.DeviceId).Distinct().ToList();
 
-        if (device is null)
+        if (devices.Count == 0)
             return Ok(new { centerName = center.Name, totalDevices = 0 });
 
         var latest = await _db.EnergySnapshots
-            .Where(s => s.DeviceId == device.DeviceId)
+            .Where(s => deviceIds.Contains(s.DeviceId))
             .OrderByDescending(s => s.Timestamp)
             .FirstOrDefaultAsync(ct);
 
@@ -91,11 +99,17 @@ public class DashboardController : ControllerBase
         var monthStart = JalaliDateTimeHelper.PersianMonthStartUtc(DateTime.UtcNow);
 
         var todayKWh = await _db.EnergyConsumptions
-            .Where(c => c.DeviceId == device.DeviceId && c.Timestamp >= todayUtc)
+            .Where(c => deviceIds.Contains(c.DeviceId) && c.Timestamp >= todayUtc
+                        && c.DeltaA >= 0 && c.DeltaA <= EnergyDeltaEngine.MaxStoredRowKWh
+                        && c.DeltaB >= 0 && c.DeltaB <= EnergyDeltaEngine.MaxStoredRowKWh
+                        && c.DeltaC >= 0 && c.DeltaC <= EnergyDeltaEngine.MaxStoredRowKWh)
             .SumAsync(c => c.DeltaA + c.DeltaB + c.DeltaC, ct);
 
         var monthKWh = await _db.EnergyConsumptions
-            .Where(c => c.DeviceId == device.DeviceId && c.Timestamp >= monthStart)
+            .Where(c => deviceIds.Contains(c.DeviceId) && c.Timestamp >= monthStart
+                        && c.DeltaA >= 0 && c.DeltaA <= EnergyDeltaEngine.MaxStoredRowKWh
+                        && c.DeltaB >= 0 && c.DeltaB <= EnergyDeltaEngine.MaxStoredRowKWh
+                        && c.DeltaC >= 0 && c.DeltaC <= EnergyDeltaEngine.MaxStoredRowKWh)
             .SumAsync(c => c.DeltaA + c.DeltaB + c.DeltaC, ct);
 
         return Ok(new

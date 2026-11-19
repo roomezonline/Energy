@@ -1363,8 +1363,7 @@
         await JS.InvokeVoidAsync("closeSidebar");
         // Set default Persian date range (last 1 month) before render
         var pc = new System.Globalization.PersianCalendar();
-        var iranTz = TimeZoneInfo.FindSystemTimeZoneById("Asia/Tehran");
-        var iranNow = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, iranTz);
+        var iranNow = DateTime.UtcNow.AddHours(3).AddMinutes(30);
         _billTo = $"{pc.GetYear(iranNow):D4}/{pc.GetMonth(iranNow):D2}/{pc.GetDayOfMonth(iranNow):D2}";
         _billFrom = $"{pc.GetYear(iranNow.AddMonths(-1)):D4}/{pc.GetMonth(iranNow.AddMonths(-1)):D2}/{pc.GetDayOfMonth(iranNow.AddMonths(-1)):D2}";
 

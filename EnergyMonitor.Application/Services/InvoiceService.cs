@@ -14,6 +14,8 @@ public class InvoiceService : IInvoiceService
     private readonly IDeviceRepository _deviceRepo;
     private readonly ITariffRepository _tariffRepo;
     private readonly IBillingService _billing;
+    private readonly IEnergyReconciliationService _reconciliation;
+    private readonly IBillingEvidenceVerifier _evidence;
     private readonly IUnitOfWork _uow;
     private readonly ILogger<InvoiceService> _log;
 
@@ -23,6 +25,8 @@ public class InvoiceService : IInvoiceService
         IDeviceRepository deviceRepo,
         ITariffRepository tariffRepo,
         IBillingService billing,
+        IEnergyReconciliationService reconciliation,
+        IBillingEvidenceVerifier evidence,
         IUnitOfWork uow,
         ILogger<InvoiceService> log)
     {
@@ -31,12 +35,17 @@ public class InvoiceService : IInvoiceService
         _deviceRepo = deviceRepo;
         _tariffRepo = tariffRepo;
         _billing = billing;
+        _reconciliation = reconciliation;
+        _evidence = evidence;
         _uow = uow;
         _log = log;
     }
 
     public async Task<SaveInvoiceResult> SaveInvoiceAsync(SaveInvoiceRequest request, CancellationToken ct = default)
     {
+        if (string.IsNullOrWhiteSpace(request.FromDate) || string.IsNullOrWhiteSpace(request.ToDate))
+            return new SaveInvoiceResult { Success = false, Error = "بازه تاریخ الزامی است" };
+
         if (request.IdempotencyKey.HasValue)
         {
             var existing = await _invoiceRepo.GetByIdempotencyKeyAsync(request.IdempotencyKey.Value, ct);
@@ -47,6 +56,14 @@ public class InvoiceService : IInvoiceService
         var center = await _centerRepo.GetByIdAsync(request.CenterId, ct);
         if (center is null)
             return new SaveInvoiceResult { Success = false, Error = "مرکز یافت نشد" };
+
+        // The device must exist and belong to the center; CalculateAsync re-validates this.
+        if (!string.IsNullOrWhiteSpace(request.DeviceId))
+        {
+            var device = await _deviceRepo.GetByDeviceIdAsync(request.DeviceId, ct);
+            if (device is null || device.CenterId != center.Id)
+                return new SaveInvoiceResult { Success = false, Error = "دستگاه مشخص شده برای این مرکز یافت نشد" };
+        }
 
         Guid tariffId;
         if (request.TariffId.HasValue && request.TariffId.Value != Guid.Empty)
@@ -63,6 +80,7 @@ public class InvoiceService : IInvoiceService
         var billingRequest = new BillingCalculationRequest
         {
             CenterId = request.CenterId,
+            DeviceId = string.IsNullOrWhiteSpace(request.DeviceId) ? null : request.DeviceId,
             TariffId = request.TariffId,
             FromDate = request.FromDate,
             ToDate = request.ToDate
@@ -77,6 +95,103 @@ public class InvoiceService : IInvoiceService
         {
             _log.LogError(ex, "Billing calculation failed for center {CenterId}", center.Id);
             return new SaveInvoiceResult { Success = false, Error = "خطا در محاسبه صورت‌حساب" };
+        }
+
+        // Hard gate: a bill may only be issued from devices whose calibration has been
+        // validated against a reference measurement. Without this, a unit that was never
+        // calibrated (or was reset) would silently produce an authoritative invoice.
+        if (!billing.AllDevicesCalibrated)
+        {
+            var parts = new List<string>();
+            if (billing.UncalibratedDeviceIds.Count > 0)
+                parts.Add("کالیبراسیون تأیید نشده: " + string.Join("، ", billing.UncalibratedDeviceIds));
+            if (billing.ExpiredCalibrationDeviceIds.Count > 0)
+                parts.Add("اعتبار کالیبراسیون منقضی: " + string.Join("، ", billing.ExpiredCalibrationDeviceIds));
+
+            var devices = parts.Count > 0 ? string.Join(" | ", parts) : "نامشخص";
+            _log.LogWarning("Invoice refused for center {CenterId}: calibration gate {Devices}",
+                center.Id, devices);
+            return new SaveInvoiceResult
+            {
+                Success = false,
+                Error = $"صدور صورت‌حساب ممکن نیست: {devices}"
+            };
+        }
+
+        // Completeness gate: a calibrated meter that was offline for part of the period
+        // did not measure that part. Issuing a "final" invoice would silently drop the
+        // unbilled energy, so the period must be covered before it can be billed.
+        if (!billing.AllDevicesComplete)
+        {
+            var details = billing.DataQuality
+                .Where(q => !q.IsComplete)
+                .Select(q => $"{q.DeviceId} (پوشش {q.CoveragePercent:0.#}٪، بزرگ‌ترین شکاف {q.MaxGapHours:0.##} ساعت)")
+                .ToList();
+            var detailText = details.Count > 0 ? string.Join("، ", details) : "نامشخص";
+            _log.LogWarning("Invoice refused for center {CenterId}: incomplete period for {Details}",
+                center.Id, detailText);
+            return new SaveInvoiceResult
+            {
+                Success = false,
+                Error = $"صدور صورت‌حساب ممکن نیست: دادهٔ این دوره کامل نیست: {detailText}. "
+                        + "پوشش داده باید حداقل ۹۵٪ و بزرگ‌ترین شکاف حداکثر ۲ ساعت باشد."
+            };
+        }
+
+        // Integrity gate: the derived consumption rows are a deterministic projection of the
+        // raw cumulative counters in EnergySnapshots, but they are ordinary editable rows.
+        // Recompute the counter total for the exact period and refuse to issue when the billed
+        // number diverges materially. This is what makes an edited/duplicated/fabricated
+        // consumption row unable to silently change an invoice.
+        var integrityProblems = new List<string>();
+        foreach (var deviceId in billing.DataQuality.Select(q => q.DeviceId).Distinct())
+        {
+            var audit = await _reconciliation.AuditCountersAsync(
+                deviceId, billing.FromUtc, billing.ToUtc, ct);
+
+            if (!audit.IsConsistent)
+            {
+                integrityProblems.Add(
+                    $"{deviceId} (کنتور {audit.CounterKWh:0.###} کیلووات‌ساعت / صورت‌حساب {audit.BilledKWh:0.###} کیلووات‌ساعت، اختلاف {audit.DifferenceKWh:0.###})");
+            }
+        }
+
+        if (integrityProblems.Count > 0)
+        {
+            var detailText = string.Join("، ", integrityProblems);
+            _log.LogError("Invoice refused for center {CenterId}: counter/consumption divergence: {Details}",
+                center.Id, detailText);
+            return new SaveInvoiceResult
+            {
+                Success = false,
+                Error = $"صدور صورت‌حساب ممکن نیست: عدد صورت‌حساب با شمارندهٔ خام کنتور هم‌خوانی ندارد: {detailText}. "
+                        + "این نشانهٔ تغییر یا تکثیر دادهٔ محاسبه‌شده است؛ ابتدا بازسازی از روی دادهٔ خام را بررسی کنید."
+            };
+        }
+
+        // Evidence gate: the numbers above are only trustworthy if the raw rows they came from
+        // are still the rows that were written and still match the externally sealed head.
+        // A consistent-but-fabricated history (all hashes recomputed) is caught only by the
+        // anchor; an edited channel value is caught by the row hash. Both refuse the invoice.
+        var evidenceProblems = new List<string>();
+        foreach (var deviceId in billing.DataQuality.Select(q => q.DeviceId).Distinct())
+        {
+            var issues = await _evidence.VerifyAsync(deviceId, billing.FromUtc, billing.ToUtc, ct);
+            foreach (var issue in issues)
+                evidenceProblems.Add($"{deviceId}: {issue.Detail}");
+        }
+
+        if (evidenceProblems.Count > 0)
+        {
+            var detailText = string.Join("، ", evidenceProblems);
+            _log.LogError("Invoice refused for center {CenterId}: snapshot evidence failed: {Details}",
+                center.Id, detailText);
+            return new SaveInvoiceResult
+            {
+                Success = false,
+                Error = $"صدور صورت‌حساب ممکن نیست: اصالت دادهٔ خام این دوره تأیید نشد: {detailText}. "
+                        + "پس از بررسی و بازگردانی دادهٔ صحیح، تاریخچه را دوباره مهر (Anchor) کنید."
+            };
         }
 
         // Apply overrides from request
@@ -95,6 +210,7 @@ public class InvoiceService : IInvoiceService
             {
                 InvoiceNumber = invoiceNumber,
                 CenterId = center.Id,
+                DeviceId = billing.DeviceId,
                 TariffId = tariff.Id,
                 IdempotencyKey = request.IdempotencyKey,
                 FromDate = request.FromDate,
@@ -114,6 +230,24 @@ public class InvoiceService : IInvoiceService
                 TaxAmount = billing.TaxAmount,
                 GrandTotal = billing.GrandTotal,
                 Status = InvoiceStatus.Final,
+                DataQualityJson = JsonSerializer.Serialize(new
+                {
+                    issuedAtUtc = DateTime.UtcNow,
+                    minCoveragePercent = 95m,
+                    maxGapHours = 2m,
+                    devices = billing.DataQuality.Select(q => new
+                    {
+                        q.DeviceId,
+                        q.PeriodHours,
+                        q.CoveredHours,
+                        q.CoveragePercent,
+                        q.MaxGapHours,
+                        q.MissingHours,
+                        q.SampleCount,
+                        q.IsComplete,
+                        q.Issues
+                    })
+                }),
                 CreatedByUserId = request.CreatedByUserId,
                 TariffSnapshot = new TariffSnapshot
                 {
@@ -207,40 +341,90 @@ public class InvoiceService : IInvoiceService
         catch (Exception ex)
         {
             await _uow.RollbackTransactionAsync(ct);
+
+            // A concurrent request with the same idempotency key won the unique index:
+            // return its invoice instead of failing the operator's click.
+            if (request.IdempotencyKey.HasValue && IsDuplicateKey(ex))
+            {
+                var existing = await _invoiceRepo.GetByIdempotencyKeyAsync(request.IdempotencyKey.Value, ct);
+                if (existing is not null)
+                    return new SaveInvoiceResult { Success = true, Invoice = existing, IsDuplicate = true };
+            }
+
             _log.LogError(ex, "Failed to save invoice for center {CenterId}", center.Id);
             return new SaveInvoiceResult { Success = false, Error = "خطا در ذخیره صورتحساب" };
         }
     }
 
+    private static bool IsDuplicateKey(Exception ex)
+    {
+        for (var e = ex; e is not null; e = e.InnerException)
+        {
+            var msg = e.Message;
+            if (msg.Contains("duplicate key", StringComparison.OrdinalIgnoreCase)
+                || msg.Contains("UNIQUE KEY", StringComparison.OrdinalIgnoreCase)
+                || msg.Contains("IX_InvoiceRecords", StringComparison.OrdinalIgnoreCase)
+                || msg.Contains("Cannot insert duplicate", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Applies manual overrides coherently.
+    ///
+    /// The old implementation overwrote every field it touched and then unconditionally
+    /// recomputed SubTotal/Tax/GrandTotal from the *auto* components, so an override of
+    /// e.g. TollAmount or GrandTotal was silently discarded, and overriding a period cost
+    /// did not change EnergyCost at all (the invoice header kept the automatic value).
+    /// Here each override is tracked: dependent values are recomputed only when the user
+    /// did not override them directly.
+    /// </summary>
     private static void ApplyOverrides(BillingCalculationResult billing, List<BillingOverrideItem> overrides)
     {
+        bool energyOverridden = false, tollOverridden = false, taxOverridden = false, totalOverridden = false;
+        bool offOverridden = false, midOverridden = false, peakOverridden = false;
+
         foreach (var ov in overrides)
         {
             if (!ov.OverrideValue.HasValue) continue;
+            var value = ov.OverrideValue.Value;
+
             switch (ov.FieldName)
             {
-                case "OffPeakCost": billing.OffPeakCost = ov.OverrideValue.Value; break;
-                case "MidPeakCost": billing.MidPeakCost = ov.OverrideValue.Value; break;
-                case "PeakCost": billing.PeakCost = ov.OverrideValue.Value; break;
-                case "EnergyCost": billing.EnergyCost = ov.OverrideValue.Value; break;
-                case "MonthlyFixedFeeTotal": billing.MonthlyFixedFeeTotal = ov.OverrideValue.Value; break;
-                case "DemandCost": billing.DemandCost = ov.OverrideValue.Value; break;
-                case "ReactivePenalty": billing.ReactivePenalty = ov.OverrideValue.Value; break;
-                case "PeakPenalty": billing.PeakPenalty = ov.OverrideValue.Value; break;
-                case "OffPeakDiscount": billing.OffPeakDiscount = ov.OverrideValue.Value; break;
-                case "Article16Cost": billing.Article16Cost = ov.OverrideValue.Value; break;
-                case "TollAmount": billing.TollAmount = ov.OverrideValue.Value; break;
-                case "TaxAmount": billing.TaxAmount = ov.OverrideValue.Value; break;
-                case "GrandTotal": billing.GrandTotal = ov.OverrideValue.Value; break;
+                case "OffPeakCost": billing.OffPeakCost = value; offOverridden = true; break;
+                case "MidPeakCost": billing.MidPeakCost = value; midOverridden = true; break;
+                case "PeakCost": billing.PeakCost = value; peakOverridden = true; break;
+                case "EnergyCost": billing.EnergyCost = value; energyOverridden = true; break;
+                case "MonthlyFixedFeeTotal": billing.MonthlyFixedFeeTotal = value; break;
+                case "DemandCost": billing.DemandCost = value; break;
+                case "ReactivePenalty": billing.ReactivePenalty = value; break;
+                case "PeakPenalty": billing.PeakPenalty = value; break;
+                case "OffPeakDiscount": billing.OffPeakDiscount = value; break;
+                case "Article16Cost": billing.Article16Cost = value; break;
+                case "TollAmount": billing.TollAmount = value; tollOverridden = true; break;
+                case "TaxAmount": billing.TaxAmount = value; taxOverridden = true; break;
+                case "GrandTotal": billing.GrandTotal = value; totalOverridden = true; break;
             }
         }
-        // Recompute subtotal and grand total
-        billing.SubTotal = billing.EnergyCost + billing.MonthlyFixedFeeTotal + billing.DemandCost
-                         + billing.ReactivePenalty + billing.PeakPenalty + billing.Article16Cost
-                         - billing.OffPeakDiscount;
-        if (billing.SubTotal < 0) billing.SubTotal = 0;
-        billing.TaxAmount = Math.Round((billing.SubTotal + billing.TollAmount) * billing.TaxPercent / 100m, 0);
-        billing.GrandTotal = billing.SubTotal + billing.TollAmount + billing.TaxAmount;
+
+        // A period-cost override must roll up into the energy total, otherwise the
+        // invoice shows a total that does not equal the sum of its lines.
+        if (!energyOverridden && (offOverridden || midOverridden || peakOverridden))
+            billing.EnergyCost = billing.OffPeakCost + billing.MidPeakCost + billing.PeakCost;
+
+        billing.SubTotal = Math.Max(0,
+            billing.EnergyCost + billing.MonthlyFixedFeeTotal + billing.DemandCost + billing.ReactivePenalty
+            + billing.PeakPenalty + billing.Article16Cost - billing.OffPeakDiscount);
+
+        if (!tollOverridden)
+            billing.TollAmount = Math.Round(billing.SubTotal * billing.TollPercent / 100m, 0);
+
+        if (!taxOverridden)
+            billing.TaxAmount = Math.Round((billing.SubTotal + billing.TollAmount) * billing.TaxPercent / 100m, 0);
+
+        if (!totalOverridden)
+            billing.GrandTotal = billing.SubTotal + billing.TollAmount + billing.TaxAmount;
     }
 
     // Helpers to get time slots from tariff or type config

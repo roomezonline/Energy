@@ -93,10 +93,12 @@ private:
         if (!_windowActive) {
             _windowActive = true;
             _windowStart = millis();
-            for (int i = 0; i < 3; i++) {
-                _w[i] = _WindowData();
-                _winRef(i).valid = false;
-            }
+            // Only reset the collection buffer. The published `WindowAgg.valid`
+            // flags belong to the last COMPLETED window and must survive the
+            // start of the next one, otherwise `phaseXWin` is almost always
+            // omitted from the payload (the window is cleared 1 s after it is
+            // produced and the device publishes every 15 s).
+            for (int i = 0; i < 3; i++) _w[i] = _WindowData();
         }
     }
 

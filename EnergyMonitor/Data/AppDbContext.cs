@@ -14,6 +14,8 @@ public class AppDbContext : DbContext
     public DbSet<DeviceConfig> DeviceConfigs => Set<DeviceConfig>();
     public DbSet<DeviceInfo> Devices => Set<DeviceInfo>();
     public DbSet<EnergyConsumption> EnergyConsumptions => Set<EnergyConsumption>();
+    public DbSet<EnergyChainAnchor> EnergyChainAnchors => Set<EnergyChainAnchor>();
+    public DbSet<EnergySnapshotRetentionRoot> EnergySnapshotRetentionRoots => Set<EnergySnapshotRetentionRoot>();
     public DbSet<EnergyLimit> EnergyLimits => Set<EnergyLimit>();
     public DbSet<NewsArticle> NewsArticles => Set<NewsArticle>();
     public DbSet<SliderImage> SliderImages => Set<SliderImage>();
@@ -82,11 +84,42 @@ public class AppDbContext : DbContext
             e.HasKey(x => x.Id);
             e.Property(x => x.Id).ValueGeneratedOnAdd();
             e.HasIndex(x => new { x.DeviceId, x.Timestamp }).IsUnique();
+            e.Property(x => x.PrevHash).HasMaxLength(64);
+            e.Property(x => x.RecordHash).HasMaxLength(64);
         });
         model.Entity<EnergyConsumption>(e =>
         {
             e.HasKey(x => x.Id);
             e.Property(x => x.Id).ValueGeneratedOnAdd();
+            // Query index (non-unique: legacy production data contains duplicates that
+            // cannot be removed automatically). Program.cs creates the same index on
+            // existing databases.
+            e.HasIndex(x => new { x.DeviceId, x.Timestamp });
+        });
+        model.Entity<EnergyChainAnchor>(e =>
+        {
+            // Explicit schema: this table must be readable regardless of the login's default
+            // schema, because a missed read would silently report "no anchor" (weaker evidence).
+            e.ToTable("EnergyChainAnchors", "dbo");
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Id).ValueGeneratedOnAdd();
+            e.Property(x => x.DeviceId).HasMaxLength(100).IsRequired();
+            e.Property(x => x.HeadHash).HasMaxLength(64).IsRequired();
+            e.Property(x => x.Signature).HasMaxLength(64).IsRequired();
+            e.Property(x => x.Note).HasMaxLength(400);
+            e.HasIndex(x => new { x.DeviceId, x.CreatedAtUtc });
+        });
+        model.Entity<EnergySnapshotRetentionRoot>(e =>
+        {
+            e.ToTable("EnergySnapshotRetentionRoots", "dbo");
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Id).ValueGeneratedOnAdd();
+            e.Property(x => x.DeviceId).HasMaxLength(100).IsRequired();
+            e.Property(x => x.FirstRetainedPrevHash).HasMaxLength(64);
+            e.Property(x => x.PrunedThroughHash).HasMaxLength(64);
+            e.Property(x => x.Signature).HasMaxLength(64).IsRequired();
+            e.Property(x => x.Note).HasMaxLength(400);
+            e.HasIndex(x => new { x.DeviceId, x.CreatedAtUtc });
         });
         model.Entity<Invoice>(e =>
         {

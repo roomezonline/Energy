@@ -45,6 +45,10 @@ stdout.txt
 
 ## Database & migration scripts (generated)
 *.sql
+!scripts/energy-audit.sql
+# Reviewed, hand-written operational scripts must ship with the code that documents them.
+!scripts/reset-operational-data.sql
+!scripts/archive-seals.ps1
 
 ## Uploads (user content)
 EnergyMonitor/wwwroot/uploads/

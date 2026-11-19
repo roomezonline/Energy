@@ -32,12 +32,28 @@ var conn = builder.Configuration.GetConnectionString("DefaultConnection")
     ?? throw new InvalidOperationException("Connection string 'DefaultConnection' is required");
 
 // Old DbContext (primary — migrations, controllers, services)
+//
+// The SQL Server is reached over the public internet, so a pooled connection can be
+// dropped mid-query ("physical connection is not usable", SqlException.Number = -1,
+// class 20). EF's default transient list does not include -1, so a perfectly valid
+// read/write surfaces as HTTP 500. Retrying those is safe here because every write we
+// care about is idempotent at the database level (unique (DeviceId, Timestamp) indexes,
+// invoice idempotency keys), and it is the difference between "page broken" and
+// "page worked".
+var transientErrorNumbers = new[] { -1 };
 builder.Services.AddDbContext<OldDbContext>(opts =>
-    opts.UseSqlServer(conn, sqlOpts => sqlOpts.EnableRetryOnFailure()));
+    opts.UseSqlServer(conn, sqlOpts => sqlOpts.EnableRetryOnFailure(
+        maxRetryCount: 4,
+        maxRetryDelay: TimeSpan.FromSeconds(8),
+        errorNumbersToAdd: transientErrorNumbers)));
 
 // New DbContext (read-only for new repositories — no migrations)
 builder.Services.AddDbContext<NewDbContext>(opts =>
-    opts.UseSqlServer(conn, sqlOpts => sqlOpts.EnableRetryOnFailure().UseQuerySplittingBehavior(QuerySplittingBehavior.SplitQuery)),
+    opts.UseSqlServer(conn, sqlOpts => sqlOpts.EnableRetryOnFailure(
+            maxRetryCount: 4,
+            maxRetryDelay: TimeSpan.FromSeconds(8),
+            errorNumbersToAdd: transientErrorNumbers)
+        .UseQuerySplittingBehavior(QuerySplittingBehavior.SplitQuery)),
     contextLifetime: ServiceLifetime.Scoped,
     optionsLifetime: ServiceLifetime.Scoped);
 
@@ -100,6 +116,10 @@ builder.Services.AddScoped<IEnergySnapshotReader, EnergySnapshotReader>();
 builder.Services.AddScoped<IBillingService, BillingService>();
 builder.Services.AddScoped<IConsumptionService, ConsumptionService>();
 builder.Services.AddScoped<IInvoiceService, InvoiceService>();
+builder.Services.AddScoped<IEnergyReconciliationService, EnergyReconciliationService>();
+builder.Services.AddScoped<IBillingEvidenceVerifier, BillingEvidenceVerifier>();
+builder.Services.AddScoped<SnapshotIntegrityService>();
+builder.Services.AddScoped<SnapshotRetentionService>();
 
 // New DI — Cross-cutting
 builder.Services.AddSingleton(new JwtTokenGenerator(jwtKey, jwtIssuer, jwtAudience));
@@ -117,8 +137,12 @@ builder.Services.AddControllers()
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 builder.Services.AddScoped<AlarmService>();
+builder.Services.Configure<IngestionSecurityOptions>(
+    builder.Configuration.GetSection(IngestionSecurityOptions.SectionName));
+builder.Services.AddScoped<DeviceAuthService>();
 builder.Services.AddHostedService<AlarmCleanupService>();
 builder.Services.AddHostedService<ConsumptionMonitorService>();
+builder.Services.AddHostedService<DeviceSilenceMonitor>();
 
 builder.Services.AddResponseCompression(opts =>
 {
@@ -297,6 +321,69 @@ IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('EnergySnap
     }
     catch (Exception ex) { logger.LogWarning(ex, "Migration: EnergySnapshots PersianTimestamp column"); }
 
+    // Tamper-evident snapshot chain (see SnapshotChainEngine). Nullable so legacy rows stay
+    // valid and are reported as "unchained" instead of being silently treated as sealed.
+    try
+    {
+        db.Database.ExecuteSqlRaw(@"
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('EnergySnapshots') AND name = 'PrevHash')
+    ALTER TABLE EnergySnapshots ADD PrevHash nvarchar(64) NULL;
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('EnergySnapshots') AND name = 'RecordHash')
+    ALTER TABLE EnergySnapshots ADD RecordHash nvarchar(64) NULL;");
+    }
+    catch (Exception ex) { logger.LogWarning(ex, "Migration: EnergySnapshots chain columns"); }
+
+    // Signed external anchors of the chain head (see ChainAnchorEngine). Append-only.
+    // Schema is explicit: the app's login has a non-dbo default schema, so an unqualified
+    // CREATE TABLE would silently land outside dbo and break resets/backups that assume dbo.
+    try
+    {
+        db.Database.ExecuteSqlRaw(@"
+IF NOT EXISTS (SELECT 1 FROM sys.objects WHERE object_id = OBJECT_ID('dbo.EnergyChainAnchors') AND type = 'U')
+BEGIN
+    CREATE TABLE dbo.EnergyChainAnchors (
+        Id int IDENTITY(1,1) NOT NULL PRIMARY KEY,
+        DeviceId nvarchar(100) NOT NULL,
+        HeadHash nvarchar(64) NOT NULL,
+        HeadTicks bigint NOT NULL,
+        [RowCount] int NOT NULL,
+        CreatedAtUtc datetime2 NOT NULL,
+        Signature nvarchar(64) NOT NULL,
+        Note nvarchar(400) NULL
+    );
+    CREATE INDEX IX_EnergyChainAnchors_DeviceId_CreatedAtUtc
+        ON dbo.EnergyChainAnchors (DeviceId, CreatedAtUtc);
+END
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.EnergyChainAnchors') AND name = 'Note')
+    ALTER TABLE dbo.EnergyChainAnchors ADD Note nvarchar(400) NULL;");
+    }
+    catch (Exception ex) { logger.LogWarning(ex, "Migration: EnergyChainAnchors table"); }
+
+    // Signed retention roots (see RetentionRootEngine). Append-only: one row per prune per device.
+    // Explicit dbo schema for the same reason as the anchor table above.
+    try
+    {
+        db.Database.ExecuteSqlRaw(@"
+IF NOT EXISTS (SELECT 1 FROM sys.objects WHERE object_id = OBJECT_ID('dbo.EnergySnapshotRetentionRoots') AND type = 'U')
+BEGIN
+    CREATE TABLE dbo.EnergySnapshotRetentionRoots (
+        Id int IDENTITY(1,1) NOT NULL PRIMARY KEY,
+        DeviceId nvarchar(100) NOT NULL,
+        FirstRetainedTicks bigint NOT NULL,
+        FirstRetainedPrevHash nvarchar(64) NULL,
+        PrunedRows int NOT NULL,
+        PrunedThroughTicks bigint NOT NULL,
+        PrunedThroughHash nvarchar(64) NULL,
+        CreatedAtUtc datetime2 NOT NULL,
+        Signature nvarchar(64) NOT NULL,
+        Note nvarchar(400) NULL
+    );
+    CREATE INDEX IX_EnergySnapshotRetentionRoots_DeviceId_CreatedAtUtc
+        ON dbo.EnergySnapshotRetentionRoots (DeviceId, CreatedAtUtc);
+END");
+    }
+    catch (Exception ex) { logger.LogWarning(ex, "Migration: EnergySnapshotRetentionRoots table"); }
+
     // Create EnergyConsumptions table if missing
     try
     {
@@ -322,6 +409,16 @@ BEGIN
 END");
     }
     catch (Exception ex) { logger.LogWarning(ex, "Migration: EnergyConsumptions table"); }
+
+    // Ensure query index exists even if table was created outside this block.
+    // Non-unique + covered (duplicates exist in prod data; unique creation would fail).
+    try
+    {
+        db.Database.ExecuteSqlRaw(@"
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID('EnergyConsumptions') AND name = 'IX_EnergyConsumptions_DeviceId_Timestamp')
+    CREATE NONCLUSTERED INDEX IX_EnergyConsumptions_DeviceId_Timestamp ON EnergyConsumptions (DeviceId, Timestamp) INCLUDE (DeltaA, DeltaB, DeltaC);");
+    }
+    catch (Exception ex) { logger.LogWarning(ex, "Migration: EnergyConsumptions index"); }
 
     // Add IsBackfill column if missing
     try
@@ -394,6 +491,18 @@ BEGIN
 END");
     }
     catch (Exception ex) { logger.LogWarning(ex, "Migration: EnergySnapshots table"); }
+
+    // Ingestion reads "latest snapshot for this device" on every payload and the
+    // reconciliation/reporting paths range-scan by device+time. Keep a non-unique index
+    // for existing databases too (legacy duplicates would block a unique index).
+    try
+    {
+        db.Database.ExecuteSqlRaw(@"
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID('EnergySnapshots') AND name = 'IX_EnergySnapshots_DeviceId_Timestamp')
+    CREATE NONCLUSTERED INDEX IX_EnergySnapshots_DeviceId_Timestamp ON EnergySnapshots (DeviceId, [Timestamp])
+    INCLUDE (EnergyA, EnergyB, EnergyC);");
+    }
+    catch (Exception ex) { logger.LogWarning(ex, "Migration: EnergySnapshots index"); }
 
     // Remove old Tehran center, keep only Ramhormoz
     try
@@ -778,6 +887,37 @@ IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Devices') 
     }
     catch (Exception ex) { logger.LogWarning(ex, "Migration: CityId/RegionId/ApiKey columns"); }
 
+    // Calibration gate + per-device calibration audit trail.
+    // A device starts uncalibrated, so it cannot silently produce billable data after a
+    // fresh install or a reset.
+    try
+    {
+        db.Database.ExecuteSqlRaw(@"
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Devices') AND name = 'IsCalibrated')
+    ALTER TABLE Devices ADD IsCalibrated bit NOT NULL DEFAULT 0;
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Devices') AND name = 'CalibratedAt')
+    ALTER TABLE Devices ADD CalibratedAt datetime2 NULL;
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Devices') AND name = 'CalibrationValidUntil')
+    ALTER TABLE Devices ADD CalibrationValidUntil datetime2 NULL;
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Devices') AND name = 'ApiKeyIssuedAt')
+    ALTER TABLE Devices ADD ApiKeyIssuedAt datetime2 NULL;
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Devices') AND name = 'CalibrationNote')
+    ALTER TABLE Devices ADD CalibrationNote nvarchar(1000) NULL;
+IF NOT EXISTS (SELECT 1 FROM sys.objects WHERE object_id = OBJECT_ID('DeviceCalibrationAudits') AND type = 'U')
+BEGIN
+    CREATE TABLE DeviceCalibrationAudits (
+        Id uniqueidentifier NOT NULL PRIMARY KEY,
+        DeviceId nvarchar(100) NOT NULL,
+        Action nvarchar(30) NOT NULL,
+        Note nvarchar(1000) NULL,
+        PerformedBy nvarchar(200) NOT NULL DEFAULT N'',
+        PerformedAt datetime2 NOT NULL DEFAULT GETUTCDATE()
+    );
+    CREATE INDEX IX_DeviceCalibrationAudits_DeviceId ON DeviceCalibrationAudits (DeviceId, PerformedAt);
+END");
+    }
+    catch (Exception ex) { logger.LogWarning(ex, "Migration: calibration columns/audit table"); }
+
     // Create TieredRates table + add Demand columns to Tariffs
     try
     {
@@ -1048,6 +1188,152 @@ BEGIN TRY ALTER TABLE Invoices ALTER COLUMN TaxAmount decimal(18,2) NOT NULL; EN
 BEGIN TRY ALTER TABLE Invoices ALTER COLUMN GrandTotal decimal(18,2) NOT NULL; END TRY BEGIN CATCH END CATCH");
     }
     catch (Exception ex) { logger.LogWarning(ex, "Migration: Invoices columns to decimal"); }
+
+    // ─────────────────────────────────────────────────────────────────────────────
+    //  Invoice persistence schema (new DbContext: InvoiceRecords / InvoiceRecordDetails)
+    //
+    //  The new context maps Invoice -> InvoiceRecords and InvoiceDetail ->
+    //  InvoiceRecordDetails, but neither table was ever created by a migration
+    //  (EnsureCreated() is a no-op once the old context has created the database),
+    //  so saving an invoice failed with "Invalid object name 'InvoiceRecords'".
+    //  These blocks are idempotent and also fix the legacy TariffSnapshots shape,
+    //  which lacked every column the new entity writes.
+    // ─────────────────────────────────────────────────────────────────────────────
+    try
+    {
+        db.Database.ExecuteSqlRaw(@"
+IF NOT EXISTS (SELECT 1 FROM sys.objects WHERE object_id = OBJECT_ID('InvoiceRecords') AND type = 'U')
+BEGIN
+    CREATE TABLE InvoiceRecords (
+        Id uniqueidentifier NOT NULL PRIMARY KEY,
+        InvoiceNumber nvarchar(50) NOT NULL,
+        CenterId uniqueidentifier NOT NULL,
+        DeviceId nvarchar(100) NULL,
+        TariffId uniqueidentifier NOT NULL,
+        IdempotencyKey uniqueidentifier NULL,
+        FromDate nvarchar(max) NOT NULL DEFAULT N'',
+        ToDate nvarchar(max) NOT NULL DEFAULT N'',
+        Days int NOT NULL DEFAULT 0,
+        Months int NOT NULL DEFAULT 0,
+        TotalKWh decimal(14,4) NOT NULL DEFAULT 0,
+        EnergyCost decimal(18,2) NOT NULL DEFAULT 0,
+        MonthlyFixedFeeTotal decimal(18,2) NOT NULL DEFAULT 0,
+        ReactivePenalty decimal(18,2) NOT NULL DEFAULT 0,
+        SubTotal decimal(18,2) NOT NULL DEFAULT 0,
+        TaxAmount decimal(18,2) NOT NULL DEFAULT 0,
+        GrandTotal decimal(18,2) NOT NULL DEFAULT 0,
+        PeakPenalty decimal(18,2) NULL,
+        OffPeakDiscount decimal(18,2) NULL,
+        Article16Cost decimal(18,2) NULL,
+        DemandCost decimal(18,2) NULL,
+        TollAmount decimal(18,2) NULL,
+        Status nvarchar(20) NOT NULL DEFAULT N'Draft',
+        Notes nvarchar(max) NULL,
+        DataQualityJson nvarchar(max) NULL,
+        CreatedByUserId uniqueidentifier NULL,
+        CreatedAt datetime2 NOT NULL DEFAULT GETUTCDATE()
+    );
+    CREATE UNIQUE INDEX UX_InvoiceRecords_InvoiceNumber ON InvoiceRecords (InvoiceNumber);
+    CREATE INDEX IX_InvoiceRecords_CenterId ON InvoiceRecords (CenterId);
+    CREATE UNIQUE INDEX UX_InvoiceRecords_IdempotencyKey ON InvoiceRecords (IdempotencyKey)
+        WHERE IdempotencyKey IS NOT NULL;
+END");
+    }
+    catch (Exception ex) { logger.LogWarning(ex, "Migration: InvoiceRecords table"); }
+
+    try
+    {
+        db.Database.ExecuteSqlRaw(@"
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('InvoiceRecords') AND name = 'DeviceId')
+    ALTER TABLE InvoiceRecords ADD DeviceId nvarchar(100) NULL;");
+    }
+    catch (Exception ex) { logger.LogWarning(ex, "Migration: InvoiceRecords.DeviceId"); }
+
+    try
+    {
+        db.Database.ExecuteSqlRaw(@"
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('InvoiceRecords') AND name = 'DataQualityJson')
+    ALTER TABLE InvoiceRecords ADD DataQualityJson nvarchar(max) NULL;");
+    }
+    catch (Exception ex) { logger.LogWarning(ex, "Migration: InvoiceRecords.DataQualityJson"); }
+
+    try
+    {
+        db.Database.ExecuteSqlRaw(@"
+IF NOT EXISTS (SELECT 1 FROM sys.objects WHERE object_id = OBJECT_ID('InvoiceRecordDetails') AND type = 'U')
+BEGIN
+    CREATE TABLE InvoiceRecordDetails (
+        Id uniqueidentifier NOT NULL PRIMARY KEY,
+        InvoiceId uniqueidentifier NOT NULL,
+        Phase nvarchar(5) NOT NULL DEFAULT N'',
+        PeriodType nvarchar(20) NOT NULL DEFAULT N'',
+        KWh decimal(14,4) NOT NULL DEFAULT 0,
+        RatePerKWh decimal(14,2) NOT NULL DEFAULT 0,
+        Amount decimal(18,2) NOT NULL DEFAULT 0,
+        Penalty decimal(18,2) NULL
+    );
+    CREATE INDEX IX_InvoiceRecordDetails_InvoiceId ON InvoiceRecordDetails (InvoiceId);
+END");
+    }
+    catch (Exception ex) { logger.LogWarning(ex, "Migration: InvoiceRecordDetails table"); }
+
+    // Legacy TariffSnapshots was created with (TariffId, Phase, PeriodType, RatePerKWh) and
+    // TariffId NOT NULL. The entity writes none of those, so every insert failed.
+    try
+    {
+        db.Database.ExecuteSqlRaw(@"
+BEGIN TRY ALTER TABLE TariffSnapshots ALTER COLUMN TariffId uniqueidentifier NULL; END TRY BEGIN CATCH END CATCH
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('TariffSnapshots') AND name = 'OriginalTariffId')
+    ALTER TABLE TariffSnapshots ADD OriginalTariffId uniqueidentifier NULL;
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('TariffSnapshots') AND name = 'TariffName')
+    ALTER TABLE TariffSnapshots ADD TariffName nvarchar(200) NOT NULL DEFAULT N'';
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('TariffSnapshots') AND name = 'SummerOffPeakStart')
+BEGIN
+    ALTER TABLE TariffSnapshots ADD SummerOffPeakStart nvarchar(10) NOT NULL DEFAULT N'';
+    ALTER TABLE TariffSnapshots ADD SummerOffPeakEnd nvarchar(10) NOT NULL DEFAULT N'';
+    ALTER TABLE TariffSnapshots ADD SummerMidPeakStart nvarchar(10) NOT NULL DEFAULT N'';
+    ALTER TABLE TariffSnapshots ADD SummerMidPeakEnd nvarchar(10) NOT NULL DEFAULT N'';
+    ALTER TABLE TariffSnapshots ADD SummerPeakStart nvarchar(10) NOT NULL DEFAULT N'';
+    ALTER TABLE TariffSnapshots ADD SummerPeakEnd nvarchar(10) NOT NULL DEFAULT N'';
+    ALTER TABLE TariffSnapshots ADD WinterOffPeakStart nvarchar(10) NOT NULL DEFAULT N'';
+    ALTER TABLE TariffSnapshots ADD WinterOffPeakEnd nvarchar(10) NOT NULL DEFAULT N'';
+    ALTER TABLE TariffSnapshots ADD WinterMidPeakStart nvarchar(10) NOT NULL DEFAULT N'';
+    ALTER TABLE TariffSnapshots ADD WinterMidPeakEnd nvarchar(10) NOT NULL DEFAULT N'';
+    ALTER TABLE TariffSnapshots ADD WinterPeakStart nvarchar(10) NOT NULL DEFAULT N'';
+    ALTER TABLE TariffSnapshots ADD WinterPeakEnd nvarchar(10) NOT NULL DEFAULT N'';
+END;
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('TariffSnapshots') AND name = 'OffPeakRate')
+BEGIN
+    ALTER TABLE TariffSnapshots ADD OffPeakRate decimal(14,2) NOT NULL DEFAULT 0;
+    ALTER TABLE TariffSnapshots ADD MidPeakRate decimal(14,2) NOT NULL DEFAULT 0;
+    ALTER TABLE TariffSnapshots ADD PeakRate decimal(14,2) NOT NULL DEFAULT 0;
+    ALTER TABLE TariffSnapshots ADD MonthlyFixedFee decimal(14,2) NOT NULL DEFAULT 0;
+    ALTER TABLE TariffSnapshots ADD ReactivePenaltyThreshold decimal(5,3) NOT NULL DEFAULT 0;
+    ALTER TABLE TariffSnapshots ADD ReactivePenaltyMultiplier decimal(5,2) NOT NULL DEFAULT 0;
+END");
+    }
+    catch (Exception ex) { logger.LogWarning(ex, "Migration: TariffSnapshots entity columns"); }
+
+    // Atomic invoice numbering. COUNT(*)+1 (the previous implementation) is not atomic and
+    // reuses numbers after a delete, so concurrent saves collided on the unique index.
+    try
+    {
+        db.Database.ExecuteSqlRaw(@"
+IF NOT EXISTS (SELECT 1 FROM sys.sequences WHERE name = 'InvoiceNumberSeq')
+BEGIN
+    DECLARE @start bigint = 1;
+    IF OBJECT_ID('InvoiceRecords', 'U') IS NOT NULL
+    BEGIN
+        SELECT @start = ISNULL(MAX(TRY_CAST(SUBSTRING(InvoiceNumber, 14, 20) AS bigint)), 0) + 1
+        FROM InvoiceRecords
+        WHERE InvoiceNumber LIKE 'INV-%';
+    END
+    DECLARE @create nvarchar(max) =
+        N'CREATE SEQUENCE InvoiceNumberSeq AS bigint START WITH ' + CAST(@start AS nvarchar(20)) + N' INCREMENT BY 1';
+    EXEC sp_executesql @create;
+END");
+    }
+    catch (Exception ex) { logger.LogWarning(ex, "Migration: InvoiceNumberSeq sequence"); }
 
     // Create TariffOverrides table
     try

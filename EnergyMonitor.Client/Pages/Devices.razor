@@ -16,6 +16,9 @@
         </div>
         <div class="dev-top-r">
             <button class="dev-btn dev-btn-help" @onclick="() => _showHelp = true" title="راهنما">❓</button>
+            <button class="dev-btn dev-btn-key" @onclick="BulkIssueKeys" disabled="@_keyBusy">
+                🔑 صدور کلید برای دستگاه‌های بدون کلید
+            </button>
             <button class="dev-btn dev-btn-add" @onclick="OpenCreate">+ دستگاه جدید</button>
         </div>
     </div>
@@ -86,6 +89,23 @@
                                 <span class="dev-card-il">فاز</span>
                                 <span class="dev-card-iv">@d.PhaseCount</span>
                             </div>
+                            <div class="dev-card-i">
+                                <span class="dev-card-il">کلید API</span>
+                                <span class="dev-card-iv @(d.HasApiKey ? "dev-key-ok" : "dev-key-missing")">
+                                    @if (d.HasApiKey)
+                                    {
+                                        <span>دارد</span>
+                                        @if (d.ApiKeyIssuedAt is DateTime issued)
+                                        {
+                                            <span class="dev-key-date"> · @issued.ToPersianDateTime()</span>
+                                        }
+                                    }
+                                    else
+                                    {
+                                        <span>ندارد</span>
+                                    }
+                                </span>
+                            </div>
                         </div>
                     </div>
                     <div class="dev-card-ftr">
@@ -100,6 +120,9 @@
                             }
                         </div>
                         <div class="dev-card-acts">
+                            <button class="dev-btn-sm dev-btn-key" @onclick="() => IssueKey(d)" disabled="@_keyBusy" title="صدور یا چرخش کلید دستگاه">
+                                🔑 کلید
+                            </button>
                             <button class="dev-btn-sm dev-btn-edit" @onclick="() => OpenEdit(d)">ویرایش</button>
                             <button class="dev-btn-sm dev-btn-del" @onclick="() => ConfirmDelete(d)">حذف</button>
                         </div>
@@ -217,6 +240,42 @@
         </div>
     </div>
 }
+
+@* Issued keys (shown once) *@
+@if (_issuedKeys.Count > 0)
+{
+    <div class="dev-overlay" @onclick="CloseKeys">
+        <div class="dev-modal dev-modal-form dev-modal-keys" @onclick:stopPropagation>
+            <div class="dev-mh">
+                <span class="dev-mh-t dev-mh-t-key">🔑 کلیدهای صادرشده</span>
+                <button class="dev-mh-x" @onclick="CloseKeys">&times;</button>
+            </div>
+            <div class="dev-mb">
+                <div class="dev-key-warn">
+                    این کلیدها <b>فقط همین یک بار</b> نمایش داده می‌شوند و روی سرور فقط هش آن‌ها ذخیره است.
+                    هر کلید را همین حالا در تنظیمات دستگاه مربوطه ذخیره کنید؛ بعد از بستن این پنجره راهی برای بازیابی وجود ندارد.
+                </div>
+                <div class="dev-key-list">
+                    @foreach (var k in _issuedKeys)
+                    {
+                        <div class="dev-key-row">
+                            <span class="dev-key-dev ltr">@k.DeviceId</span>
+                            <code class="dev-key-val ltr">@k.ApiKey</code>
+                        </div>
+                    }
+                </div>
+                @if (!string.IsNullOrEmpty(_keyCopyState))
+                {
+                    <div class="dev-key-copy">@_keyCopyState</div>
+                }
+            </div>
+            <div class="dev-mf">
+                <button class="dev-btn dev-btn-help" @onclick="CopyKeys">📋 کپی همه</button>
+                <button class="dev-btn dev-btn-save" @onclick="CloseKeys">بستن</button>
+            </div>
+        </div>
+    </div>
+}
 }
 else
 {
@@ -235,6 +294,10 @@ else
     private RawDevice? _editing;
     private DeviceForm _form = new();
     private RawDevice? _deleteTarget;
+
+    private bool _keyBusy;
+    private List<IssuedKey> _issuedKeys = new();
+    private string _keyCopyState = "";
 
     protected override async Task OnInitializedAsync()
     {
@@ -270,6 +333,102 @@ else
 
     private void ConfirmDelete(RawDevice d) => _deleteTarget = d;
     private string NextDeviceId() { var m = 0; foreach (var x in _devices) { if (x.DeviceId.StartsWith("DEV-") && int.TryParse(x.DeviceId[4..], out var n) && n > m) m = n; } return $"DEV-{m + 1:D3}"; }
+
+    // ── Provisioning keys ──
+    // The plaintext key exists only in the response that created it. It is shown once and
+    // never persisted client-side (no localStorage, no cache) so a shared workstation
+    // cannot leak the fleet's credentials later.
+    private async Task IssueKey(RawDevice d)
+    {
+        if (_keyBusy) return;
+        _keyBusy = true;
+        StateHasChanged();
+        try
+        {
+            var resp = await Http.PostAsync($"api/v2/devices/{d.Id}/api-key", null);
+            if (resp.IsSuccessStatusCode)
+            {
+                var ok = await resp.Content.ReadFromJsonAsync<IssuedKeyResponse>();
+                if (ok is not null && !string.IsNullOrEmpty(ok.ApiKey))
+                {
+                    _issuedKeys = new List<IssuedKey> { new() { DeviceId = ok.DeviceId, ApiKey = ok.ApiKey } };
+                    _keyCopyState = "";
+                    if (ok.Rotated)
+                        Toast.ShowWarning("کلید قبلی این دستگاه باطل شد؛ کلید جدید در تنظیمات دستگاه ذخیره کنید");
+                    else
+                        Toast.ShowSuccess("کلید API صادر شد");
+                }
+                await Load();
+            }
+            else
+            {
+                Toast.ShowError(await ReadError(resp));
+            }
+        }
+        catch { Toast.ShowError("صدور کلید ناموفق بود"); }
+        finally { _keyBusy = false; StateHasChanged(); }
+    }
+
+    private async Task BulkIssueKeys()
+    {
+        if (_keyBusy) return;
+        _keyBusy = true;
+        StateHasChanged();
+        try
+        {
+            var resp = await Http.PostAsJsonAsync("api/v2/devices/api-keys/bulk", new { onlyMissing = true });
+            if (resp.IsSuccessStatusCode)
+            {
+                var ok = await resp.Content.ReadFromJsonAsync<BulkIssuedResponse>();
+                _issuedKeys = ok?.Issued?.Select(x => new IssuedKey { DeviceId = x.DeviceId, ApiKey = x.ApiKey }).ToList() ?? new();
+                _keyCopyState = "";
+                if (_issuedKeys.Count == 0)
+                    Toast.ShowInfo("همهٔ دستگاه‌های فعال کلید دارند؛ کلیدی صادر نشد");
+                else
+                    Toast.ShowSuccess($"{_issuedKeys.Count} کلید صادر شد؛ همین حالا ذخیره کنید");
+                await Load();
+            }
+            else
+            {
+                Toast.ShowError(await ReadError(resp));
+            }
+        }
+        catch { Toast.ShowError("صدور گروهی کلید ناموفق بود"); }
+        finally { _keyBusy = false; StateHasChanged(); }
+    }
+
+    private void CloseKeys()
+    {
+        _issuedKeys = new();
+        _keyCopyState = "";
+    }
+
+    private async Task CopyKeys()
+    {
+        try
+        {
+            var text = string.Join("\n", _issuedKeys.Select(k => $"{k.DeviceId},{k.ApiKey}"));
+            await JS.InvokeVoidAsync("navigator.clipboard.writeText", text);
+            _keyCopyState = "کلیدها در کلیپ‌بورد کپی شدند (قالب: شناسه دستگاه,کلید).";
+        }
+        catch
+        {
+            _keyCopyState = "کپی خودکار ممکن نشد؛ کلیدها را دستی انتخاب و کپی کنید.";
+        }
+    }
+
+    private static async Task<string> ReadError(HttpResponseMessage resp)
+    {
+        try
+        {
+            var json = await resp.Content.ReadAsStringAsync();
+            var doc = System.Text.Json.JsonDocument.Parse(json);
+            if (doc.RootElement.TryGetProperty("error", out var e)) return e.GetString() ?? "خطا";
+            if (doc.RootElement.TryGetProperty("title", out var t)) return t.GetString() ?? "خطا";
+        }
+        catch { }
+        return $"خطا در انجام عملیات (کد {(int)resp.StatusCode})";
+    }
 
     private async Task Save()
     {
@@ -335,6 +494,27 @@ else
         public int PhaseCount { get; set; } = 3;
         public DateTime CreatedAt { get; set; }
         public string CenterName { get; set; } = "";
+        public bool HasApiKey { get; set; }
+        public DateTime? ApiKeyIssuedAt { get; set; }
+    }
+
+    public class IssuedKey
+    {
+        public string DeviceId { get; set; } = "";
+        public string ApiKey { get; set; } = "";
+    }
+
+    public class IssuedKeyResponse
+    {
+        public string DeviceId { get; set; } = "";
+        public string ApiKey { get; set; } = "";
+        public bool Rotated { get; set; }
+    }
+
+    public class BulkIssuedResponse
+    {
+        public List<IssuedKey> Issued { get; set; } = new();
+        public int Count { get; set; }
     }
 
     public class CenterRef { public Guid Id { get; set; } public string Name { get; set; } = ""; public string Code { get; set; } = ""; }
@@ -368,6 +548,20 @@ else
 .dev-btn-add:hover{box-shadow:var(--shadow-blue);transform:translateY(-1px)}
 .dev-btn-help{background:var(--bg);color:var(--text-secondary);border:1px solid var(--border);padding:10px 12px}
 .dev-btn-help:hover{background:var(--bg-alt);color:var(--text)}
+.dev-btn-key{background:rgba(59,130,246,.1);color:var(--blue);border:1px solid rgba(59,130,246,.35)}
+.dev-btn-key:hover{background:rgba(59,130,246,.18)}
+.dev-btn-sm.dev-btn-key{background:rgba(59,130,246,.1);color:var(--blue);border:1px solid rgba(59,130,246,.3)}
+.dev-key-ok{color:var(--green);font-weight:700}
+.dev-key-missing{color:var(--red);font-weight:700}
+.dev-key-date{color:var(--text-muted);font-weight:500;font-size:11px}
+.dev-modal-keys{max-width:640px}
+.dev-mh-t-key{color:var(--blue)}
+.dev-key-warn{background:#fff7e6;border:1px solid #ffd591;color:#8a5a00;border-radius:10px;padding:10px 12px;font-size:12.5px;line-height:1.9;margin-bottom:12px}
+.dev-key-list{max-height:340px;overflow:auto;display:flex;flex-direction:column;gap:6px}
+.dev-key-row{display:flex;gap:10px;align-items:center;background:var(--bg-alt,#f8fafc);border:1px solid var(--border);border-radius:8px;padding:7px 10px}
+.dev-key-dev{font-size:11.5px;color:var(--text-secondary);min-width:110px;font-weight:700}
+.dev-key-val{font-size:11.5px;word-break:break-all;color:var(--text)}
+.dev-key-copy{margin-top:10px;font-size:12px;color:var(--green);font-weight:700}
 .dev-btn-cancel{background:var(--bg);color:var(--text-secondary);border:1px solid var(--border)}
 .dev-btn-cancel:hover{background:var(--bg-alt)}
 .dev-btn-save{background:var(--grad-blue);color:#fff}

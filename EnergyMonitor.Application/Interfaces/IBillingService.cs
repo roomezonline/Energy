@@ -1,5 +1,7 @@
 namespace EnergyMonitor.Application.Interfaces;
 
+using EnergyMonitor.Application.Energy;
+
 public class BillingCalculationRequest
 {
     public Guid CenterId { get; set; }
@@ -38,11 +40,20 @@ public class BillingResultItem
 public class BillingCalculationResult
 {
     public Guid CenterId { get; set; }
+    /// <summary>Device the calculation was restricted to (null = all active devices of the center).</summary>
+    public string? DeviceId { get; set; }
     public Guid? TariffId { get; set; }
     public string CenterName { get; set; } = string.Empty;
     public string TariffName { get; set; } = string.Empty;
     public string FromDate { get; set; } = string.Empty;
     public string ToDate { get; set; } = string.Empty;
+
+    /// <summary>Exact UTC period start used for the data reads (inclusive).</summary>
+    public DateTime FromUtc { get; set; }
+
+    /// <summary>Exact UTC period end used for the data reads (exclusive).</summary>
+    public DateTime ToUtc { get; set; }
+
     public int Days { get; set; }
     public int Months { get; set; }
 
@@ -131,8 +142,26 @@ public class BillingCalculationResult
     public int TaxPercent { get; set; } = 9;
     public decimal TaxAmount { get; set; }
     public decimal GrandTotal { get; set; }
+    public decimal TollPercent { get; set; }
 
     public List<BillingPeriodDetail> PeriodDetails { get; set; } = new();
+
+    // Calibration / data-quality gate. An invoice may only be issued when every included
+    // device has a validated calibration; otherwise the numbers are an estimate, not a bill.
+    public bool AllDevicesCalibrated { get; set; }
+    public List<string> UncalibratedDeviceIds { get; set; } = new();
+
+    // Calibrated once but past its expiry: accuracy is no longer attested.
+    public List<string> ExpiredCalibrationDeviceIds { get; set; } = new();
+
+    // Period completeness gate. Calibration proves the meter counts correctly; this proves
+    // it was actually reporting for the whole period. Without it a week of missing
+    // telemetry silently becomes a week of unbilled energy on a "final" invoice.
+    public bool AllDevicesComplete { get; set; }
+    public List<string> IncompleteDeviceIds { get; set; } = new();
+    public List<DataCompletenessResult> DataQuality { get; set; } = new();
+
+    public List<string> Warnings { get; set; } = new();
 
     // Editable items for manual override
     public List<BillingResultItem> EditableItems { get; set; } = new();

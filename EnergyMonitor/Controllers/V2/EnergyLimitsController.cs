@@ -1,8 +1,8 @@
-using EnergyMonitor.Domain.Entities;
-using EnergyMonitor.Domain.Interfaces;
+using EnergyMonitor.Data;
 using EnergyMonitor.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
 
 namespace EnergyMonitor.Controllers.V2;
 
@@ -11,57 +11,135 @@ namespace EnergyMonitor.Controllers.V2;
 [Route("api/v2/limits")]
 public class EnergyLimitsController : ControllerBase
 {
-    private readonly IRepository<EnergyLimit> _limits;
-    private readonly IUnitOfWork _uow;
+    private static readonly string[] AllowedLimitTypes = { "Consumption", "Power" };
+    private static readonly string[] AllowedPeriodTypes = { "Daily", "Weekly", "Monthly", "Bimonthly" };
+
+    private readonly AppDbContext _db;
     private readonly ICurrentUserService _currentUser;
 
-    public EnergyLimitsController(IRepository<EnergyLimit> limits, IUnitOfWork uow, ICurrentUserService currentUser)
+    public EnergyLimitsController(AppDbContext db, ICurrentUserService currentUser)
     {
-        _limits = limits;
-        _uow = uow;
+        _db = db;
         _currentUser = currentUser;
     }
 
     [HttpGet("by-center/{centerId:guid}")]
-    public async Task<IActionResult> GetByCenter(Guid centerId, CancellationToken ct)
+    public async Task<IActionResult> GetByCenter(Guid centerId, [FromQuery] string? deviceId)
     {
         if (!_currentUser.CanAccessCenter(centerId)) return Forbid();
-        var list = await _limits.FindAsync(l => l.CenterId == centerId, ct);
+        var query = _db.EnergyLimits.AsNoTracking().Where(l => l.CenterId == centerId);
+        if (!string.IsNullOrEmpty(deviceId))
+        {
+            var device = await _db.Devices.FirstOrDefaultAsync(d => d.DeviceId == deviceId && d.CenterId == centerId);
+            if (device is not null)
+                query = query.Where(l => l.DeviceId == device.Id);
+            else
+                return Ok(new List<object>());
+        }
+        else
+            query = query.Where(l => l.DeviceId == null);
+        var list = await query
+            .OrderBy(l => l.LimitType).ThenBy(l => l.PeriodType)
+            .ToListAsync();
         return Ok(list);
     }
 
     [HttpPost]
-    public async Task<IActionResult> Create([FromBody] EnergyLimit limit, CancellationToken ct)
+    public async Task<IActionResult> Create([FromBody] LimitRequest request)
     {
-        if (!_currentUser.CanAccessCenter(limit.CenterId)) return Forbid();
-        _limits.Add(limit);
-        await _uow.SaveChangesAsync(ct);
-        return CreatedAtAction(nameof(GetByCenter), new { centerId = limit.CenterId }, limit);
+        if (request.CenterId == Guid.Empty)
+            return BadRequest(new { error = "شناسه مرکز الزامی است" });
+        if (!_currentUser.CanAccessCenter(request.CenterId)) return Forbid();
+
+        var validationError = Validate(request);
+        if (validationError is not null) return BadRequest(new { error = validationError });
+
+        Guid? deviceGuid = null;
+        if (!string.IsNullOrEmpty(request.DeviceId))
+        {
+            var device = await _db.Devices.FirstOrDefaultAsync(d => d.DeviceId == request.DeviceId && d.CenterId == request.CenterId);
+            if (device is null)
+                return BadRequest(new { error = "دستگاه مشخص شده به این مرکز تعلق ندارد" });
+            deviceGuid = device.Id;
+        }
+
+        var limit = new EnergyLimit
+        {
+            Id = Guid.NewGuid(),
+            CenterId = request.CenterId,
+            DeviceId = deviceGuid,
+            LimitType = request.LimitType,
+            PeriodType = request.PeriodType,
+            MaxValue = request.MaxValue,
+            AlertThresholdPercent = request.AlertThresholdPercent,
+            IsActive = request.IsActive
+        };
+        _db.EnergyLimits.Add(limit);
+        await _db.SaveChangesAsync();
+        return Ok(limit);
     }
 
     [HttpPut("{id:guid}")]
-    public async Task<IActionResult> Update(Guid id, [FromBody] EnergyLimit dto, CancellationToken ct)
+    public async Task<IActionResult> Update(Guid id, [FromBody] LimitRequest request)
     {
-        var limit = await _limits.GetByIdAsync(id, ct);
+        var limit = await _db.EnergyLimits.FindAsync(id);
         if (limit is null) return NotFound();
+        if (!_currentUser.CanAccessCenter(limit.CenterId)) return Forbid();
 
-        limit.LimitType = dto.LimitType;
-        limit.PeriodType = dto.PeriodType;
-        limit.MaxValue = dto.MaxValue;
-        limit.AlertThresholdPercent = dto.AlertThresholdPercent;
-        limit.IsActive = dto.IsActive;
-        _limits.Update(limit);
-        await _uow.SaveChangesAsync(ct);
+        var validationError = Validate(request);
+        if (validationError is not null) return BadRequest(new { error = validationError });
+
+        Guid? deviceGuid = null;
+        if (!string.IsNullOrEmpty(request.DeviceId))
+        {
+            var device = await _db.Devices.FirstOrDefaultAsync(d => d.DeviceId == request.DeviceId && d.CenterId == limit.CenterId);
+            if (device is null)
+                return BadRequest(new { error = "دستگاه مشخص شده به این مرکز تعلق ندارد" });
+            deviceGuid = device.Id;
+        }
+
+        limit.LimitType = request.LimitType;
+        limit.PeriodType = request.PeriodType;
+        limit.MaxValue = request.MaxValue;
+        limit.AlertThresholdPercent = request.AlertThresholdPercent;
+        limit.IsActive = request.IsActive;
+        limit.DeviceId = deviceGuid;
+        await _db.SaveChangesAsync();
         return Ok(limit);
     }
 
     [HttpDelete("{id:guid}")]
-    public async Task<IActionResult> Delete(Guid id, CancellationToken ct)
+    public async Task<IActionResult> Delete(Guid id)
     {
-        var limit = await _limits.GetByIdAsync(id, ct);
+        var limit = await _db.EnergyLimits.FindAsync(id);
         if (limit is null) return NotFound();
-        _limits.Remove(limit);
-        await _uow.SaveChangesAsync(ct);
+        if (!_currentUser.CanAccessCenter(limit.CenterId)) return Forbid();
+        _db.EnergyLimits.Remove(limit);
+        await _db.SaveChangesAsync();
         return NoContent();
+    }
+
+    private static string? Validate(LimitRequest limit)
+    {
+        if (string.IsNullOrWhiteSpace(limit.LimitType) || !AllowedLimitTypes.Contains(limit.LimitType))
+            return "نوع محدودیت نامعتبر است (Consumption یا Power)";
+        if (string.IsNullOrWhiteSpace(limit.PeriodType) || !AllowedPeriodTypes.Contains(limit.PeriodType))
+            return "دوره نامعتبر است (Daily، Weekly، Monthly یا Bimonthly)";
+        if (limit.MaxValue <= 0)
+            return "حداکثر مقدار باید بزرگتر از صفر باشد";
+        if (limit.AlertThresholdPercent <= 0 || limit.AlertThresholdPercent > 100)
+            return "آستانه هشدار باید بین ۱ تا ۱۰۰ باشد";
+        return null;
+    }
+
+    public class LimitRequest
+    {
+        public Guid CenterId { get; set; }
+        public string? DeviceId { get; set; }
+        public string LimitType { get; set; } = "";
+        public string PeriodType { get; set; } = "";
+        public decimal MaxValue { get; set; }
+        public decimal AlertThresholdPercent { get; set; } = 80;
+        public bool IsActive { get; set; } = true;
     }
 }

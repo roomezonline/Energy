@@ -79,6 +79,20 @@ const int     MAX_HTTP_RESPONSE  = 2048;
 const float   PZEM_ENERGY_MAX    = 4294967.0f;  
 const float   MAX_ENERGY_DELTA   = 0.5f;        
 
+// Device API keys are sent verbatim in an HTTP header ("X-Api-Key: <key>"). A key
+// containing CR, LF, NUL or any other non-printable byte could terminate the header
+// block early and inject extra request lines, so only printable ASCII without
+// spaces is accepted. Server-generated keys are 43-char base64url, but operators may
+// paste a shared secret, hence the wider 16..200 length window.
+inline bool isValidApiKeyString(const String& v) {
+    if (v.length() < 16 || v.length() > 200) return false;
+    for (size_t i = 0; i < v.length(); i++) {
+        const char c = v[i];
+        if (c < 0x21 || c > 0x7E) return false;
+    }
+    return true;
+}
+
 
 
 
@@ -124,7 +138,7 @@ struct CalibrationFactors {
     float pf;
     float energy;
     float offset;
-    CalibrationFactors() : current(2.05f), power(2.10f), pf(1.02f), energy(1.08f), offset(0.0f) {}
+    CalibrationFactors() : current(2.05f), power(2.10f), pf(1.02f), energy(2.10f), offset(0.0f) {}
 };
 
 extern CalibrationFactors g_cal;

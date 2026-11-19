@@ -1,3 +1,4 @@
+using EnergyMonitor.Application.Energy;
 using EnergyMonitor.Data;
 using EnergyMonitor.Services;
 using EnergyMonitor.Shared;
@@ -51,20 +52,21 @@ public class DashboardController : ControllerBase
         // Persian (Jalali) month start — NOT the Gregorian month boundary
         var monthStart = JalaliDateTimeHelper.PersianMonthStartUtc(nowUtc);
 
-        // Consumption from EnergyConsumptions — use server-side SUM for performance
-        // (was loading 100K+ rows into memory with ToListAsync then Summing in C#)
+        // Consumption from EnergyConsumptions — use server-side SUM for performance.
+        // Bounds come from the shared engine constant so this screen, reports and the
+        // invoice always total the same rows.
         var todayKWh = await db.EnergyConsumptions
             .Where(c => c.DeviceId == deviceId && c.Timestamp >= todayStart
-                     && c.DeltaA >= 0 && c.DeltaA <= 5000
-                     && c.DeltaB >= 0 && c.DeltaB <= 5000
-                     && c.DeltaC >= 0 && c.DeltaC <= 5000)
+                     && c.DeltaA >= 0 && c.DeltaA <= EnergyDeltaEngine.MaxStoredRowKWh
+                     && c.DeltaB >= 0 && c.DeltaB <= EnergyDeltaEngine.MaxStoredRowKWh
+                     && c.DeltaC >= 0 && c.DeltaC <= EnergyDeltaEngine.MaxStoredRowKWh)
             .SumAsync(c => c.DeltaA + c.DeltaB + c.DeltaC);
 
         var monthKWh = await db.EnergyConsumptions
             .Where(c => c.DeviceId == deviceId && c.Timestamp >= monthStart
-                     && c.DeltaA >= 0 && c.DeltaA <= 5000
-                     && c.DeltaB >= 0 && c.DeltaB <= 5000
-                     && c.DeltaC >= 0 && c.DeltaC <= 5000)
+                     && c.DeltaA >= 0 && c.DeltaA <= EnergyDeltaEngine.MaxStoredRowKWh
+                     && c.DeltaB >= 0 && c.DeltaB <= EnergyDeltaEngine.MaxStoredRowKWh
+                     && c.DeltaC >= 0 && c.DeltaC <= EnergyDeltaEngine.MaxStoredRowKWh)
             .SumAsync(c => c.DeltaA + c.DeltaB + c.DeltaC);
 
         // Peaks from EnergyConsumptions
@@ -86,16 +88,23 @@ public class DashboardController : ControllerBase
         var peakCA = Sanitize(todayPeak?.peakA ?? 0, 100);
         var peakCB = Sanitize(todayPeak?.peakB ?? 0, 100);
         var peakCC = Sanitize(todayPeak?.peakC ?? 0, 100);
-        var peakWA = Sanitize(todayPeak?.peakWA ?? 0, 20000);
-        var peakWB = Sanitize(todayPeak?.peakWB ?? 0, 20000);
-        var peakWC = Sanitize(todayPeak?.peakWC ?? 0, 20000);
+        // PZEM-004T: 230 V × 100 A ≈ 23 kW per phase. 25 kW leaves headroom without
+        // hiding a real peak (the old 20 kW bound did).
+        var peakWA = Sanitize(todayPeak?.peakWA ?? 0, 25_000);
+        var peakWB = Sanitize(todayPeak?.peakWB ?? 0, 25_000);
+        var peakWC = Sanitize(todayPeak?.peakWC ?? 0, 25_000);
 
         var resolvedThreshold = nowUtc.AddSeconds(-60);
+        // Include center-wide alarms (DeviceId null), otherwise a limit configured for
+        // the whole center never shows on any device dashboard.
         var allActiveAlarms = center != null
-            ? await db.AlarmLogs.Where(a => a.DeviceId == deviceId && !a.IsResolved).ToListAsync()
+            ? await db.AlarmLogs.Where(a => !a.IsResolved
+                    && (a.DeviceId == deviceId || (a.DeviceId == null && a.CenterId == center.Id)))
+                .ToListAsync()
             : new List<AlarmLog>();
         var recentResolved = center != null
-            ? await db.AlarmLogs.Where(a => a.DeviceId == deviceId && a.IsResolved && a.ResolvedAt >= resolvedThreshold)
+            ? await db.AlarmLogs.Where(a => a.IsResolved && a.ResolvedAt >= resolvedThreshold
+                    && (a.DeviceId == deviceId || (a.DeviceId == null && a.CenterId == center.Id)))
                 .OrderByDescending(a => a.ResolvedAt).Take(5).ToListAsync()
             : new List<AlarmLog>();
 

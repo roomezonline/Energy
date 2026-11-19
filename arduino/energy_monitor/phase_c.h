@@ -19,41 +19,49 @@ public:
 
     PhaseData read() {
         if (!_initialized) return _last;
-        PhaseData d = _last;
+        // `_last` keeps RAW values only; calibration is applied to the copy we
+        // return, never to the stored baseline (avoids double-scaling a stale
+        // value after a failed read and keeps the energy counter unscaled for
+        // EnergyTracker).
+        PhaseData raw = _last;
 
         // If disconnected, skip blocking Modbus reads — retry every 30s
         if (_failCount >= MAX_FAILS && (int32_t)(millis() - _nextRetry) < 0) {
-            d.connected = false;
-            _last = d;
-            return d;
+            raw.connected = false;
+            return raw; // do not touch _last
         }
 
         bool ok = _readRegs();
 
         if (ok) {
-            d.voltage = _values.voltage;
-            if (g_calEnabled) {
-                d.current = max(0.0f, _values.current * g_cal.current + g_cal.offset);
-                d.power   = max(0.0f, _values.power   * g_cal.power);
-                d.energy  = max(0.0f, _values.energy  * g_cal.energy);
-                float apparent = d.voltage * d.current;
-                d.pf = apparent > 0 ? constrain(d.power / apparent, 0.0f, 1.0f) : 0.0f;
-            }
+            raw.voltage = _values.voltage;
+            raw.current = _values.current;
+            raw.power   = _values.power;
+            raw.energy  = _values.energy;
+            raw.pf      = _values.pf;
             _failCount = 0;
-            d.connected = true;
+            raw.connected = true;
             _nextRetry = 0;
         } else {
             _failCount++;
-            d.connected = _failCount < MAX_FAILS;
-            if (!d.connected) {
-                d.voltage = 0; d.current = 0; d.power = 0; d.pf = 0;
-                d.energy = _last.energy;
+            raw.connected = _failCount < MAX_FAILS;
+            if (!raw.connected) {
+                raw.voltage = 0; raw.current = 0; raw.power = 0; raw.pf = 0;
+                raw.energy = _last.energy;
                 _nextRetry = millis() + 30000;
             }
         }
 
-        _last = d;
-        return d;
+        _last = raw; // raw baseline (energy unscaled)
+
+        PhaseData out = raw;
+        if (g_calEnabled) {
+            out.current = max(0.0f, out.current * g_cal.current + g_cal.offset);
+            out.power   = max(0.0f, out.power   * g_cal.power);
+            float apparent = out.voltage * out.current;
+            out.pf = apparent > 0 ? constrain(out.power / apparent, 0.0f, 1.0f) : 0.0f;
+        }
+        return out;
     }
 
     PhaseData getLast() const { return _last; }

@@ -11,6 +11,7 @@ public class InvoiceConfiguration : IEntityTypeConfiguration<Invoice>
         builder.ToTable("InvoiceRecords");
         builder.HasKey(x => x.Id);
         builder.Property(x => x.InvoiceNumber).HasMaxLength(50).IsRequired();
+        builder.Property(x => x.DeviceId).HasMaxLength(100);
         builder.HasIndex(x => x.InvoiceNumber).IsUnique();
         builder.Property(x => x.Status).HasConversion<string>().HasMaxLength(20);
         builder.Property(x => x.TotalKWh).HasColumnType("decimal(14,4)");
@@ -27,6 +28,9 @@ public class InvoiceConfiguration : IEntityTypeConfiguration<Invoice>
         builder.Property(x => x.Article16Cost).HasColumnType("decimal(18,2)");
         builder.Property(x => x.DemandCost).HasColumnType("decimal(18,2)");
         builder.Property(x => x.TollAmount).HasColumnType("decimal(18,2)");
+
+        // Coverage evidence at issuance (audit trail, not used in calculations).
+        builder.Property(x => x.DataQualityJson).HasColumnType("nvarchar(max)");
 
         builder.HasOne(x => x.TariffSnapshot).WithOne(x => x.Invoice).HasForeignKey<TariffSnapshot>(x => x.InvoiceId);
         builder.HasMany(x => x.Details).WithOne(x => x.Invoice).HasForeignKey(x => x.InvoiceId);

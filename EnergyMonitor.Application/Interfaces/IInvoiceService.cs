@@ -13,6 +13,8 @@ public class BillingOverrideItem
 public class SaveInvoiceRequest
 {
     public Guid CenterId { get; set; }
+    /// <summary>Optional device scope; must belong to <see cref="CenterId"/>.</summary>
+    public string? DeviceId { get; set; }
     public Guid? TariffId { get; set; }
     public string FromDate { get; set; } = string.Empty;
     public string ToDate { get; set; } = string.Empty;

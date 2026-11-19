@@ -7,6 +7,7 @@ public class EnergyLimit
 {
     public Guid Id { get; set; } = Guid.NewGuid();
     public Guid CenterId { get; set; }
+    public Guid? DeviceId { get; set; }
     [JsonIgnore]
     public Center? Center { get; set; }
     [JsonConverter(typeof(JsonStringEnumConverter))]

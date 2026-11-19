@@ -1,3 +1,4 @@
+using EnergyMonitor.Application.Energy;
 using EnergyMonitor.Application.Interfaces;
 using EnergyMonitor.Domain.Entities;
 using EnergyMonitor.Domain.Enums;
@@ -8,6 +9,13 @@ namespace EnergyMonitor.Application.Services;
 
 public class BillingService : IBillingService
 {
+    // Per-row sanity limits live in EnergyDeltaEngine so billing, dashboard and reports
+    // can never disagree with each other.
+    private const decimal MaxRowDeltaKWh = EnergyDeltaEngine.MaxStoredRowKWh;
+
+    private static decimal Sanitize(decimal value, decimal max)
+        => value < 0 || value > max ? 0m : value;
+
     private readonly ICenterRepository _centerRepo;
     private readonly IDeviceRepository _deviceRepo;
     private readonly IEnergySnapshotReader _snapshotReader;
@@ -40,8 +48,18 @@ public class BillingService : IBillingService
         var fromPersian = ParsePersianDate(request.FromDate, pc);
         var toPersian = ParsePersianDate(request.ToDate, pc).AddDays(1);
 
+        if (toPersian <= fromPersian)
+            throw new InvalidOperationException("بازه تاریخ نامعتبر است: تاریخ پایان باید بعد از تاریخ شروع باشد");
+
+        if ((toPersian - fromPersian).TotalDays > 400)
+            throw new InvalidOperationException("بازه تاریخ بیش از ۴۰۰ روز است");
+
         var fromUtc = TimeZoneInfo.ConvertTimeToUtc(fromPersian, iranTz);
         var toUtc = TimeZoneInfo.ConvertTimeToUtc(toPersian, iranTz);
+
+        // Rates are resolved for the year the billing period belongs to, not for
+        // "today": re-issuing a 1402 invoice in 1404 must use 1402 tariffs.
+        var periodYear = pc.GetYear(fromPersian);
 
         // Resolve tariff
         var tariffId = request.TariffId ?? center.TariffId;
@@ -53,6 +71,7 @@ public class BillingService : IBillingService
         ConsumerTypeYearlyConfig? typeConfig = null;
         YearlyBaseRate? yearlyBaseRate = null;
         ConsumerType? consumerType = null;
+        int? resolvedYear = null;
 
         if (tariffId.HasValue)
         {
@@ -67,26 +86,24 @@ public class BillingService : IBillingService
                 {
                     consumerType = await _tariffRepo.GetConsumerTypeAsync(tariff.ConsumerTypeCode, ct);
 
-                    // Auto-resolve yearly base rate:
-                    // 1. Try tariff's selected year
-                    // 2. Fall back to current Persian year
-                    // 3. Fall back to latest available year
-                    var iranNow = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, iranTz);
-                    var currentYear = pc.GetYear(iranNow);
-                    int? resolvedYear = tariff.Year;
+                    // Auto-resolve yearly base rate, most specific first:
+                    // 1. the year pinned on the tariff
+                    // 2. the year the billing period starts in
+                    // 3. the latest year available at or before the period year
+                    resolvedYear = tariff.Year;
 
-                    if (resolvedYear.HasValue)
-                        yearlyBaseRate = await _tariffRepo.GetYearlyBaseRateAsync(resolvedYear.Value, ct);
+                    if (tariff.Year.HasValue)
+                        yearlyBaseRate = await _tariffRepo.GetYearlyBaseRateAsync(tariff.Year.Value, ct);
 
                     if (yearlyBaseRate is null)
                     {
-                        yearlyBaseRate = await _tariffRepo.GetYearlyBaseRateAsync(currentYear, ct);
-                        if (yearlyBaseRate is not null) resolvedYear = currentYear;
+                        yearlyBaseRate = await _tariffRepo.GetYearlyBaseRateAsync(periodYear, ct);
+                        if (yearlyBaseRate is not null) resolvedYear = periodYear;
                     }
 
                     if (yearlyBaseRate is null)
                     {
-                        yearlyBaseRate = await _tariffRepo.GetLatestYearlyBaseRateAsync(currentYear, ct);
+                        yearlyBaseRate = await _tariffRepo.GetLatestYearlyBaseRateAsync(periodYear, ct);
                         if (yearlyBaseRate is not null) resolvedYear = yearlyBaseRate.Year;
                     }
 
@@ -102,6 +119,7 @@ public class BillingService : IBillingService
         // Fetch consumption data
         List<EnergySnapshotRowDto> snaps;
         List<string> pfDeviceIds = new();
+        var devicesInScope = new List<Device>();
         if (!string.IsNullOrEmpty(request.DeviceId))
         {
             var device = await _deviceRepo.GetByDeviceIdAsync(request.DeviceId, ct);
@@ -109,6 +127,7 @@ public class BillingService : IBillingService
                 throw new InvalidOperationException("دستگاه مشخص شده برای این مرکز یافت نشد");
             snaps = (await _snapshotReader.GetRangeAsync(device.DeviceId, fromUtc, toUtc, ct)).ToList();
             pfDeviceIds.Add(device.DeviceId);
+            devicesInScope.Add(device);
         }
         else
         {
@@ -123,66 +142,74 @@ public class BillingService : IBillingService
                 snaps.AddRange(dSnaps);
                 pfDeviceIds.Add(d.DeviceId);
             }
+            devicesInScope.AddRange(activeDevices);
         }
 
-        // Aggregate consumption
-        var hourly = new Dictionary<(DateTime Date, int Hour), (decimal A, decimal B, decimal C, decimal Power)>();
+        // Aggregate consumption in a single pass. Every row is classified exactly once,
+        // so the per-day detail and the invoice totals can never disagree near a TOU
+        // boundary (the previous code re-derived the classification in a second pass with
+        // an hour-only helper).
         decimal totalA = 0, totalB = 0, totalC = 0;
         decimal offPeakTotal = 0, midPeakTotal = 0, peakTotal = 0;
-        decimal maxHourlyPower = 0;
         var phaseA = new PhasePeriodKWh();
         var phaseB = new PhasePeriodKWh();
         var phaseC = new PhasePeriodKWh();
-        var periodDetails = new List<BillingPeriodDetail>();
+        var daily = new Dictionary<DateTime, (decimal Off, decimal Mid, decimal Peak)>();
 
         foreach (var snap in snaps)
         {
-            decimal San(decimal v) => v < 0 || v > 5000 ? 0 : v;
-            var deltaA = San(snap.DeltaA);
-            var deltaB = San(snap.DeltaB);
-            var deltaC = San(snap.DeltaC);
+            // Two independent sanity limits: the old code applied the 5000 bound meant for
+            // kWh deltas to the peak power in WATTS as well, so every site drawing more
+            // than 5 kW had its demand silently replaced by 0.
+            var deltaA = Sanitize(snap.DeltaA, MaxRowDeltaKWh);
+            var deltaB = Sanitize(snap.DeltaB, MaxRowDeltaKWh);
+            var deltaC = Sanitize(snap.DeltaC, MaxRowDeltaKWh);
             var totalDelta = deltaA + deltaB + deltaC;
-            var power = San(snap.TotalPower);
 
-            if (totalDelta > 0.001m || power > 0)
+            if (totalDelta <= 0.0001m) continue;
+
+            var iran = TimeZoneInfo.ConvertTimeFromUtc(snap.Timestamp, iranTz);
+            var dayKey = iran.Date;
+            daily.TryGetValue(dayKey, out var day);
+
+            totalA += deltaA;
+            totalB += deltaB;
+            totalC += deltaC;
+
+            var period = ClassifyHour(iran, tariff, typeConfig);
+            if (period == 0)
             {
-                var iran = TimeZoneInfo.ConvertTimeFromUtc(snap.Timestamp, iranTz);
-                var key = (iran.Date, iran.Hour);
-                if (!hourly.TryGetValue(key, out var cur))
-                    cur = (0, 0, 0, 0);
-                hourly[key] = (cur.A + deltaA, cur.B + deltaB, cur.C + deltaC, Math.Max(cur.Power, power));
-
-                totalA += deltaA;
-                totalB += deltaB;
-                totalC += deltaC;
-
-                maxHourlyPower = Math.Max(maxHourlyPower, power);
-
-                var period = ClassifyHour(iran, tariff, typeConfig);
-                offPeakTotal += period == 0 ? totalDelta : 0;
-                midPeakTotal += period == 1 ? totalDelta : 0;
-                peakTotal += period == 2 ? totalDelta : 0;
-
-                if (period == 0) { phaseA.OffPeak += deltaA; phaseB.OffPeak += deltaB; phaseC.OffPeak += deltaC; }
-                else if (period == 1) { phaseA.MidPeak += deltaA; phaseB.MidPeak += deltaB; phaseC.MidPeak += deltaC; }
-                else { phaseA.Peak += deltaA; phaseB.Peak += deltaB; phaseC.Peak += deltaC; }
+                offPeakTotal += totalDelta;
+                phaseA.OffPeak += deltaA; phaseB.OffPeak += deltaB; phaseC.OffPeak += deltaC;
+                day.Off += totalDelta;
             }
+            else if (period == 1)
+            {
+                midPeakTotal += totalDelta;
+                phaseA.MidPeak += deltaA; phaseB.MidPeak += deltaB; phaseC.MidPeak += deltaC;
+                day.Mid += totalDelta;
+            }
+            else
+            {
+                peakTotal += totalDelta;
+                phaseA.Peak += deltaA; phaseB.Peak += deltaB; phaseC.Peak += deltaC;
+                day.Peak += totalDelta;
+            }
+
+            daily[dayKey] = day;
         }
 
-        var dailyGroups = hourly.GroupBy(h => h.Key.Date).OrderBy(g => g.Key);
-        foreach (var day in dailyGroups)
+        var periodDetails = new List<BillingPeriodDetail>();
+        foreach (var day in daily.OrderBy(d => d.Key))
         {
-            var dayOffPeak = day.Where(h => ClassifyHour(iranTz, h.Key.Date, h.Key.Hour, tariff, typeConfig) == 0).Sum(h => h.Value.A + h.Value.B + h.Value.C);
-            var dayMidPeak = day.Where(h => ClassifyHour(iranTz, h.Key.Date, h.Key.Hour, tariff, typeConfig) == 1).Sum(h => h.Value.A + h.Value.B + h.Value.C);
-            var dayPeak = day.Where(h => ClassifyHour(iranTz, h.Key.Date, h.Key.Hour, tariff, typeConfig) == 2).Sum(h => h.Value.A + h.Value.B + h.Value.C);
             var pDate = $"{pc.GetYear(day.Key):D4}/{pc.GetMonth(day.Key):D2}/{pc.GetDayOfMonth(day.Key):D2}";
             periodDetails.Add(new BillingPeriodDetail
             {
                 PersianDate = pDate,
-                OffPeakKWh = Math.Round(dayOffPeak, 4),
-                MidPeakKWh = Math.Round(dayMidPeak, 4),
-                PeakKWh = Math.Round(dayPeak, 4),
-                TotalKWh = Math.Round(dayOffPeak + dayMidPeak + dayPeak, 4)
+                OffPeakKWh = Math.Round(day.Value.Off, 4),
+                MidPeakKWh = Math.Round(day.Value.Mid, 4),
+                PeakKWh = Math.Round(day.Value.Peak, 4),
+                TotalKWh = Math.Round(day.Value.Off + day.Value.Mid + day.Value.Peak, 4)
             });
         }
 
@@ -191,15 +218,87 @@ public class BillingService : IBillingService
         var totalMonths = (toPersian.Year - fromPersian.Year) * 12 + toPersian.Month - fromPersian.Month;
         var totalKWh = totalA + totalB + totalC;
 
+        // Demand is the maximum 15-minute average active power of the period, computed
+        // from the real power series. The previous implementation used the single largest
+        // row, so one noisy sample could set the demand charge for the whole month.
+        // Each phase sample is also rejected when P > V×I (physically impossible).
+        // Samples are folded into windows while streaming so a year-long period cannot
+        // exhaust memory; all the arithmetic still lives in EnergyDeltaEngine.
+        var demandAccumulators = new List<EnergyDeltaEngine.DemandAccumulator>();
+        foreach (var dev in devicesInScope.DistinctBy(d => d.DeviceId))
+        {
+            var accumulator = new EnergyDeltaEngine.DemandAccumulator(iranTz);
+            await foreach (var r in _snapshotReader.StreamPowerSamplesAsync(dev.DeviceId, fromUtc, toUtc, ct))
+            {
+                var powerW =
+                    EnergyDeltaEngine.PlausiblePhasePower(r.VoltageA, r.CurrentA, r.PowerA)
+                    + EnergyDeltaEngine.PlausiblePhasePower(r.VoltageB, r.CurrentB, r.PowerB)
+                    + EnergyDeltaEngine.PlausiblePhasePower(r.VoltageC, r.CurrentC, r.PowerC);
+
+                if (powerW > 0) accumulator.Add(r.Timestamp, powerW);
+            }
+            demandAccumulators.Add(accumulator);
+        }
+        var maxDemandKW = EnergyDeltaEngine.AggregateDemandKW(demandAccumulators);
+
+        var warnings = new List<string>();
+        if (totalKWh > 0 && maxDemandKW <= 0)
+            warnings.Add("داده‌ی توان برای محاسبه‌ی دیماند کافی نبود؛ دیماند صفر در نظر گرفته شد.");
+
+        // Calibration gate: consumption from a device whose calibration has not been
+        // validated is an estimate, not a billable measurement. A calibration that has
+        // expired is treated exactly like a missing one: the meter's accuracy is no longer
+        // attested, and billing on it would be billing on an assumption.
+        var nowUtc = DateTime.UtcNow;
+        var uncalibratedDeviceIds = devicesInScope
+            .Where(d => !d.IsCalibrated)
+            .Select(d => d.DeviceId)
+            .Distinct()
+            .ToList();
+        if (uncalibratedDeviceIds.Count > 0)
+            warnings.Add("کالیبراسیون این دستگاه‌ها تأیید نشده است و اعداد قابل استناد برای صورت‌حساب نیستند: "
+                         + string.Join("، ", uncalibratedDeviceIds));
+
+        var expiredCalibrationDeviceIds = devicesInScope
+            .Where(d => d.IsCalibrated
+                        && !CalibrationPolicy.IsValid(d.IsCalibrated, d.CalibrationValidUntil, nowUtc))
+            .Select(d => d.DeviceId)
+            .Distinct()
+            .ToList();
+        if (expiredCalibrationDeviceIds.Count > 0)
+            warnings.Add("اعتبار کالیبراسیون این دستگاه‌ها منقضی شده است و تا کالیبراسیون مجدد قابل صورت‌حساب نیستند: "
+                         + string.Join("، ", expiredCalibrationDeviceIds));
+
+        // Period completeness: calibration proves the meter counts correctly; this proves
+        // it was actually reporting for the whole period. One grouped SQL query per device
+        // (hourly counts), so a month is ~720 rows/device instead of every timestamp.
+        var dataQuality = new List<DataCompletenessResult>();
+        foreach (var dev in devicesInScope.DistinctBy(d => d.DeviceId))
+        {
+            var hourly = await _snapshotReader.GetHourlySnapshotCountsAsync(dev.DeviceId, fromUtc, toUtc, ct);
+            dataQuality.Add(DataCompletenessEngine.Evaluate(dev.DeviceId, hourly, fromUtc, toUtc));
+        }
+
+        var incompleteDevices = dataQuality.Where(q => !q.IsComplete).ToList();
+        if (incompleteDevices.Count > 0)
+        {
+            warnings.Add("دادهٔ این دستگاه‌ها در کل دوره کامل نیست؛ صورت‌حساب قطعی برای آن‌ها صادر نمی‌شود: "
+                         + string.Join("، ", incompleteDevices.Select(q =>
+                             $"{q.DeviceId} (پوشش {q.CoveragePercent:0.#}٪، بزرگ‌ترین شکاف {q.MaxGapHours:0.##} ساعت)")));
+        }
+
         // Build result
         var result = new BillingCalculationResult
         {
             CenterId = request.CenterId,
+            DeviceId = request.DeviceId,
             TariffId = tariffId,
             CenterName = center.Name,
             TariffName = tariff?.Name ?? "بدون تعرفه",
             FromDate = request.FromDate,
             ToDate = request.ToDate,
+            FromUtc = fromUtc,
+            ToUtc = toUtc,
             Days = totalDays,
             Months = totalMonths,
             OffPeakKWh = Math.Round(offPeakTotal, 4),
@@ -209,7 +308,15 @@ public class BillingService : IBillingService
             PhaseA = phaseA,
             PhaseB = phaseB,
             PhaseC = phaseC,
-            PeriodDetails = periodDetails
+            PeriodDetails = periodDetails,
+            MaxDemandKW = maxDemandKW,
+            AllDevicesCalibrated = uncalibratedDeviceIds.Count == 0 && expiredCalibrationDeviceIds.Count == 0,
+            UncalibratedDeviceIds = uncalibratedDeviceIds,
+            ExpiredCalibrationDeviceIds = expiredCalibrationDeviceIds,
+            AllDevicesComplete = incompleteDevices.Count == 0,
+            IncompleteDeviceIds = incompleteDevices.Select(q => q.DeviceId).ToList(),
+            DataQuality = dataQuality,
+            Warnings = warnings
         };
 
         if (tariff is not null)
@@ -217,7 +324,7 @@ public class BillingService : IBillingService
             // Populate consumer type info
             result.ConsumerTypeCode = effectiveConsumerTypeCode;
             result.ConsumerTypeName = consumerType?.Name;
-            result.Year = tariff.Year;
+            result.Year = resolvedYear ?? tariff.Year;
 
             // === DETERMINE EFFECTIVE RATES ===
             decimal effOffPeakRate, effMidPeakRate, effPeakRate;
@@ -338,15 +445,16 @@ public class BillingService : IBillingService
                         result.EnergyCost = result.OffPeakCost + result.MidPeakCost + result.PeakCost;
                     }
 
-                    // Demand charge
-                    result.MaxDemandKW = Math.Round(maxHourlyPower, 3);
-                    if (typeConfig.DemandChargeEnabled && typeConfig.DemandRate > 0 && maxHourlyPower > 0)
+                    // Demand charge uses the 15-minute maximum demand computed above.
+                    if (typeConfig.DemandChargeEnabled && typeConfig.DemandRate > 0 && result.MaxDemandKW > 0)
                     {
-                        result.DemandCost = Math.Round(maxHourlyPower * typeConfig.DemandRate, 0);
+                        result.DemandCost = Math.Round(result.MaxDemandKW * typeConfig.DemandRate, 0);
                     }
 
-                    // Peak penalty
-                    var isHighConsumer = IsHighConsumer(effectiveConsumerTypeCode, totalKWh, center);
+                    // Peak penalty — the 600 kWh threshold is a MONTHLY figure, so
+                    // compare it with the monthly average, not with the period total.
+                    var monthlyAverageKWh = totalMonths > 0 ? totalKWh / totalMonths : totalKWh;
+                    var isHighConsumer = IsHighConsumer(effectiveConsumerTypeCode, monthlyAverageKWh);
                     var peakCoeff = isHighConsumer ? typeConfig.PeakPenaltyCoefficient : typeConfig.PeakPenaltyNormalCoefficient;
                     if (peakCoeff > 0 && result.PeakKWh > 0)
                     {
@@ -403,11 +511,10 @@ public class BillingService : IBillingService
                     result.EnergyCost = result.OffPeakCost + result.MidPeakCost + result.PeakCost;
                 }
 
-                // Demand charge
-                result.MaxDemandKW = Math.Round(maxHourlyPower, 3);
-                if (tariff.DemandChargeEnabled && tariff.DemandRate > 0 && maxHourlyPower > 0)
+                // Demand charge uses the 15-minute maximum demand computed above.
+                if (tariff.DemandChargeEnabled && tariff.DemandRate > 0 && result.MaxDemandKW > 0)
                 {
-                    result.DemandCost = Math.Round(maxHourlyPower * tariff.DemandRate, 0);
+                    result.DemandCost = Math.Round(result.MaxDemandKW * tariff.DemandRate, 0);
                 }
             }
 
@@ -420,31 +527,32 @@ public class BillingService : IBillingService
             }
 
             // === Reactive Power Penalty (common to both modes) ===
+            // Weighted PF per phase: Σ(Pf×P)/Σ(P). Combining the raw sums across
+            // devices keeps the weighting correct even when devices have very
+            // different load levels.
+            WeightedPfSums? pfSums = null;
             if (pfDeviceIds.Count > 0)
             {
-                decimal totalPfA = 0, totalPfB = 0, totalPfC = 0;
-                int pfCount = 0;
-                foreach (var pid in pfDeviceIds)
+                foreach (var pid in pfDeviceIds.Distinct())
                 {
-                    var pa = await _snapshotReader.GetAveragePfAsync(pid, fromUtc, toUtc, ct);
-                    if (pa.HasValue) { totalPfA += pa.Value.pfA; totalPfB += pa.Value.pfB; totalPfC += pa.Value.pfC; pfCount++; }
-                }
-                if (pfCount > 0)
-                {
-                    result.AveragePfA = totalPfA / pfCount;
-                    result.AveragePfB = totalPfB / pfCount;
-                    result.AveragePfC = totalPfC / pfCount;
-                }
-                else
-                {
-                    result.AveragePfA = 0.9m; result.AveragePfB = 0.9m; result.AveragePfC = 0.9m;
+                    var part = await _snapshotReader.GetWeightedPfAsync(pid, fromUtc, toUtc, ct);
+                    if (part is null) continue;
+                    if (pfSums is null) pfSums = part;
+                    else pfSums.Add(part);
                 }
             }
-            else
-            {
-                result.AveragePfA = 0.9m; result.AveragePfB = 0.9m; result.AveragePfC = 0.9m;
-            }
-            result.AveragePf = Math.Min(Math.Min(result.AveragePfA, result.AveragePfB), result.AveragePfC);
+
+            result.AveragePfA = pfSums?.PfA ?? 0.9m;
+            result.AveragePfB = pfSums?.PfB ?? 0.9m;
+            result.AveragePfC = pfSums?.PfC ?? 0.9m;
+
+            // Overall PF is energy-weighted across phases, not the worst phase:
+            // a lightly loaded phase must not decide the reactive penalty.
+            var totalWeighted = (pfSums?.WeightedA ?? 0) + (pfSums?.WeightedB ?? 0) + (pfSums?.WeightedC ?? 0);
+            var totalWeight = (pfSums?.WeightA ?? 0) + (pfSums?.WeightB ?? 0) + (pfSums?.WeightC ?? 0);
+            result.AveragePf = totalWeight > 0
+                ? Math.Round(totalWeighted / totalWeight, 4)
+                : 0.9m;
 
             var minPf = Math.Min(Math.Min(result.AveragePfA, result.AveragePfB), result.AveragePfC);
             var isTiered = consumerType?.BillingModel == BillingModel.Tiered || consumerType?.BillingModel == BillingModel.TOU_Tiered;
@@ -464,6 +572,7 @@ public class BillingService : IBillingService
             var tollBase = result.EnergyCost + result.MonthlyFixedFeeTotal + result.DemandCost + result.ReactivePenalty + result.PeakPenalty + result.Article16Cost - result.OffPeakDiscount;
             if (tollBase < 0) tollBase = 0;
             var tollPercent = typeConfig?.TollPercent ?? 10m;
+            result.TollPercent = tollPercent;
             result.TollAmount = Math.Round(tollBase * tollPercent / 100m, 0);
 
             // === Totals ===
@@ -639,38 +748,58 @@ public class BillingService : IBillingService
     }
 
     // --- TOU Classification ---
+    //
+    // Slots are configured as "HH:mm" and are evaluated at minute resolution. The old
+    // implementation ignored the minutes entirely, so a reading at 12:59 was billed as
+    // peak even when the peak window started at 13:00 (and vice versa), and an invalid
+    // slot string crashed the whole invoice.
 
     private static int ClassifyHour(DateTime iranTime, Tariff? tariff, ConsumerTypeYearlyConfig? typeConfig)
     {
-        // Type config takes priority if available
+        var minuteOfDay = iranTime.Hour * 60 + iranTime.Minute;
+
         if (typeConfig is not null)
-            return ClassifyFromConfig(iranTime, typeConfig);
+        {
+            var isSummer = IsSummer(iranTime);
+            return ClassifyMinuteOfDay(
+                minuteOfDay,
+                isSummer ? typeConfig.SummerOffPeakStart : typeConfig.WinterOffPeakStart,
+                isSummer ? typeConfig.SummerOffPeakEnd : typeConfig.WinterOffPeakEnd,
+                isSummer ? typeConfig.SummerPeakStart : typeConfig.WinterPeakStart,
+                isSummer ? typeConfig.SummerPeakEnd : typeConfig.WinterPeakEnd);
+        }
 
-        if (tariff is null)
-            return ClassifyHourDefault(iranTime.Hour);
+        if (tariff is not null)
+        {
+            var isSummer = IsSummer(iranTime);
+            return ClassifyMinuteOfDay(
+                minuteOfDay,
+                isSummer ? tariff.SummerOffPeakStart : tariff.WinterOffPeakStart,
+                isSummer ? tariff.SummerOffPeakEnd : tariff.WinterOffPeakEnd,
+                isSummer ? tariff.SummerPeakStart : tariff.WinterPeakStart,
+                isSummer ? tariff.SummerPeakEnd : tariff.WinterPeakEnd);
+        }
 
-        var isSummer = IsSummer(iranTime);
-        var (offPeakStart, offPeakEnd) = ParseSlot(isSummer ? tariff.SummerOffPeakStart : tariff.WinterOffPeakStart,
-                                                    isSummer ? tariff.SummerOffPeakEnd : tariff.WinterOffPeakEnd);
-        var (peakStart, peakEnd) = ParseSlot(isSummer ? tariff.SummerPeakStart : tariff.WinterPeakStart,
-                                              isSummer ? tariff.SummerPeakEnd : tariff.WinterPeakEnd);
-        return Classify(iranTime.Hour, offPeakStart, offPeakEnd, peakStart, peakEnd);
+        return ClassifyHourDefault(iranTime.Hour);
     }
 
-    private static int ClassifyFromConfig(DateTime iranTime, ConsumerTypeYearlyConfig cfg)
+    private static int ClassifyMinuteOfDay(int minuteOfDay, string offPeakStart, string offPeakEnd,
+        string peakStart, string peakEnd)
     {
-        var isSummer = IsSummer(iranTime);
-        var (offPeakStart, offPeakEnd) = ParseSlot(isSummer ? cfg.SummerOffPeakStart : cfg.WinterOffPeakStart,
-                                                    isSummer ? cfg.SummerOffPeakEnd : cfg.WinterOffPeakEnd);
-        var (peakStart, peakEnd) = ParseSlot(isSummer ? cfg.SummerPeakStart : cfg.WinterPeakStart,
-                                              isSummer ? cfg.SummerPeakEnd : cfg.WinterPeakEnd);
-        return Classify(iranTime.Hour, offPeakStart, offPeakEnd, peakStart, peakEnd);
+        var (offStart, offEnd) = ParseSlot(offPeakStart, offPeakEnd);
+        var (pkStart, pkEnd) = ParseSlot(peakStart, peakEnd);
+
+        if (InSlot(minuteOfDay, offStart, offEnd)) return 0;
+        if (InSlot(minuteOfDay, pkStart, pkEnd)) return 2;
+        return 1;
     }
 
-    private static int ClassifyHour(TimeZoneInfo iranTz, DateTime date, int hour, Tariff? tariff, ConsumerTypeYearlyConfig? typeConfig)
+    private static bool InSlot(int minuteOfDay, int start, int end)
     {
-        var iranTime = date.AddHours(hour);
-        return ClassifyHour(iranTime, tariff, typeConfig);
+        if (start == end) return false; // zero-length slot
+        return start < end
+            ? minuteOfDay >= start && minuteOfDay < end
+            : minuteOfDay >= start || minuteOfDay < end; // wraps midnight
     }
 
     private static int ClassifyHourDefault(int hour)
@@ -688,42 +817,47 @@ public class BillingService : IBillingService
     }
 
     private static (int start, int end) ParseSlot(string start, string end)
-    {
-        return (int.Parse(start.Split(':')[0]), int.Parse(end.Split(':')[0]));
-    }
+        => (ParseHhMm(start, 23 * 60), ParseHhMm(end, 6 * 60));
 
-    private static int Classify(int hour, int offPeakStart, int offPeakEnd, int peakStart, int peakEnd)
+    private static int ParseHhMm(string value, int fallback)
     {
-        if (offPeakStart <= offPeakEnd)
-        {
-            if (hour >= offPeakStart && hour < offPeakEnd) return 0;
-        }
-        else
-        {
-            if (hour >= offPeakStart || hour < offPeakEnd) return 0;
-        }
-        if (peakStart <= peakEnd)
-        {
-            if (hour >= peakStart && hour < peakEnd) return 2;
-        }
-        else
-        {
-            if (hour >= peakStart || hour < peakEnd) return 2;
-        }
-        return 1;
+        if (string.IsNullOrWhiteSpace(value)) return fallback;
+
+        var parts = value.Trim().Split(':');
+        if (parts.Length < 2) return fallback;
+        if (!int.TryParse(parts[0], out var h) || !int.TryParse(parts[1], out var m)) return fallback;
+        if (h < 0 || h > 24 || m < 0 || m > 59) return fallback;
+
+        var total = h * 60 + m;
+        return total >= 24 * 60 ? 0 : total;
     }
 
     private static DateTime ParsePersianDate(string persianDate, System.Globalization.PersianCalendar pc)
     {
-        var parts = persianDate.Split('/');
-        if (parts.Length != 3) throw new ArgumentException("Invalid date format");
-        return pc.ToDateTime(int.Parse(parts[0]), int.Parse(parts[1]), int.Parse(parts[2]), 0, 0, 0, 0);
+        var parts = (persianDate ?? string.Empty).Trim().Split('/');
+        if (parts.Length != 3
+            || !int.TryParse(parts[0], out var year)
+            || !int.TryParse(parts[1], out var month)
+            || !int.TryParse(parts[2], out var day))
+        {
+            throw new InvalidOperationException($"قالب تاریخ شمسی نامعتبر است: {persianDate} (مثال صحیح: 1403/05/01)");
+        }
+
+        try
+        {
+            return pc.ToDateTime(year, month, day, 0, 0, 0, 0);
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            throw new InvalidOperationException($"تاریخ شمسی نامعتبر است: {persianDate}");
+        }
     }
 
-    private static bool IsHighConsumer(string? consumerTypeCode, decimal totalKWh, Domain.Entities.Center center)
+    private static bool IsHighConsumer(string? consumerTypeCode, decimal monthlyKWh)
     {
         if (string.IsNullOrEmpty(consumerTypeCode)) return false;
-        return consumerTypeCode == "1" && totalKWh > 600; // Residential > 600 kWh/month = high consumer
+        // 600 kWh is a monthly threshold for residential consumers.
+        return consumerTypeCode == "1" && monthlyKWh > 600;
     }
 
     private static bool IsHeavyIndustry(string? consumerTypeCode)

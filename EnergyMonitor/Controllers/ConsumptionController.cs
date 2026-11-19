@@ -1,51 +1,67 @@
+using EnergyMonitor.Application.Energy;
 using EnergyMonitor.Data;
 using EnergyMonitor.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using System.Globalization;
 
 namespace EnergyMonitor.Controllers;
 
+/// <summary>
+/// Center-level consumption summary used by the monitoring screen.
+///
+/// It now aggregates *every* active device of the center (the old code used only the
+/// first one), applies the shared sanity bounds, honours device-scoped limits and
+/// evaluates each limit on its real period (Saturday-based weeks, Persian months).
+/// </summary>
 [Authorize]
 [ApiController]
 [Route("api/consumption")]
 public class ConsumptionController : ControllerBase
 {
-    private readonly AppDbContext _db;
+    private const decimal MaxPeakCurrentA = 100m;        // PZEM-004T range
+    private const decimal MaxPeakPowerW = 25_000m;       // 230 V × 100 A ≈ 23 kW
 
-    public ConsumptionController(AppDbContext db) => _db = db;
+    private readonly AppDbContext _db;
+    private readonly ICurrentUserService _currentUser;
+
+    public ConsumptionController(AppDbContext db, ICurrentUserService currentUser)
+    {
+        _db = db;
+        _currentUser = currentUser;
+    }
 
     [HttpGet("{centerId}")]
     public async Task<IActionResult> GetCurrent(Guid centerId)
     {
+        if (!_currentUser.CanAccessCenter(centerId)) return Forbid();
+
         var center = await _db.Centers.FindAsync(centerId);
         if (center is null) return NotFound();
 
-        var device = await _db.Devices.Where(d => d.CenterId == centerId && d.IsActive)
-            .OrderBy(d => d.DisplayName).FirstOrDefaultAsync();
-        if (device is null)
+        var devices = await _db.Devices.AsNoTracking()
+            .Where(d => d.CenterId == centerId && d.IsActive)
+            .Select(d => new { d.Id, d.DeviceId })
+            .ToListAsync();
+        if (devices.Count == 0)
             return NotFound(new { error = "مرکز فاقد دستگاه فعال است" });
 
-        var deviceId = device.DeviceId;
+        var deviceIds = devices.Select(d => d.DeviceId).Distinct().ToList();
+
         var now = DateTime.UtcNow;
         var iranTz = TimeZoneInfo.FindSystemTimeZoneById("Iran Standard Time");
         var iranNow = TimeZoneInfo.ConvertTimeFromUtc(now, iranTz);
-        var todayStart = TimeZoneInfo.ConvertTimeToUtc(iranNow.Date, iranTz);
-        // Persian (Jalali) month start — NOT the Gregorian month boundary
-        var monthStart = JalaliDateTimeHelper.PersianMonthStartUtc(now);
+        var pc = new PersianCalendar();
 
-        IQueryable<EnergyConsumption> consQ = _db.EnergyConsumptions.Where(e => e.DeviceId == deviceId);
+        var todayStart = TimeZoneInfo.ConvertTimeToUtc(DateTime.SpecifyKind(iranNow.Date, DateTimeKind.Unspecified), iranTz);
+        var monthStart = LimitPeriods.StartUtc(LimitPeriods.Monthly, iranNow, iranTz, pc)!.Value;
 
-        // Today — direct SUM
-        var todayTotal = await consQ.Where(e => e.Timestamp >= todayStart)
-            .SumAsync(e => e.DeltaA + e.DeltaB + e.DeltaC);
+        var todayTotal = await SumAsync(deviceIds, todayStart);
+        var monthTotal = await SumAsync(deviceIds, monthStart);
 
-        // This month — direct SUM
-        var monthTotal = await consQ.Where(e => e.Timestamp >= monthStart)
-            .SumAsync(e => e.DeltaA + e.DeltaB + e.DeltaC);
-
-        // Peak current/power from EnergyConsumptions
-        var todayPeak = await consQ.Where(e => e.Timestamp >= todayStart)
+        var todayPeak = await _db.EnergyConsumptions
+            .Where(e => deviceIds.Contains(e.DeviceId) && e.Timestamp >= todayStart)
             .GroupBy(e => 1)
             .Select(g => new
             {
@@ -57,80 +73,130 @@ public class ConsumptionController : ControllerBase
                 peakWC = g.Max(e => e.PeakPowerC)
             }).FirstOrDefaultAsync();
 
-        var limits = await _db.EnergyLimits
+        decimal Cap(decimal v, decimal max) => v < 0 || v > max ? 0 : v;
+
+        var limits = await _db.EnergyLimits.AsNoTracking()
             .Where(l => l.CenterId == centerId && l.IsActive)
             .ToListAsync();
+
+        var deviceIdById = devices.ToDictionary(d => d.Id, d => d.DeviceId);
+        var limitViews = new List<object>(limits.Count);
+
+        foreach (var l in limits)
+        {
+            var scope = l.DeviceId.HasValue
+                ? (deviceIdById.TryGetValue(l.DeviceId.Value, out var one) ? new List<string> { one } : new List<string>())
+                : deviceIds;
+            if (scope.Count == 0) continue;
+
+            decimal value;
+            if (string.Equals(l.LimitType, "Power", StringComparison.OrdinalIgnoreCase))
+            {
+                var latestW = await _db.EnergySnapshots.AsNoTracking()
+                    .Where(s => scope.Contains(s.DeviceId) && s.TotalPower >= 0 && s.TotalPower <= EnergyDeltaEngine.MaxStoredRowPowerW)
+                    .OrderByDescending(s => s.Timestamp)
+                    .Select(s => (decimal?)s.TotalPower)
+                    .FirstOrDefaultAsync() ?? 0m;
+                value = Math.Round(latestW / 1000m, 3);
+            }
+            else
+            {
+                var start = LimitPeriods.StartUtc(l.PeriodType, iranNow, iranTz, pc);
+                value = start is null ? 0m : await SumAsync(scope, start.Value);
+            }
+
+            limitViews.Add(new
+            {
+                l.Id,
+                l.LimitType,
+                l.PeriodType,
+                l.MaxValue,
+                l.AlertThresholdPercent,
+                deviceId = l.DeviceId.HasValue
+                    ? (deviceIdById.TryGetValue(l.DeviceId.Value, out var scopedId) ? scopedId : null)
+                    : null,
+                currentValue = Math.Round(value, 2),
+                usagePercent = LimitPeriods.UsagePercent(value, l.MaxValue)
+            });
+        }
 
         return Ok(new
         {
             centerId,
-            deviceId,
+            deviceId = deviceIds[0],
             centerName = center.Name,
+            deviceCount = deviceIds.Count,
             today = new
             {
                 totalKWh = Math.Round(todayTotal, 4),
                 peakCurrent = new
                 {
-                    phaseA = Math.Round(todayPeak?.peakA ?? 0, 2),
-                    phaseB = Math.Round(todayPeak?.peakB ?? 0, 2),
-                    phaseC = Math.Round(todayPeak?.peakC ?? 0, 2)
+                    phaseA = Math.Round(Cap(todayPeak?.peakA ?? 0, MaxPeakCurrentA), 2),
+                    phaseB = Math.Round(Cap(todayPeak?.peakB ?? 0, MaxPeakCurrentA), 2),
+                    phaseC = Math.Round(Cap(todayPeak?.peakC ?? 0, MaxPeakCurrentA), 2)
                 },
                 peakPower = new
                 {
-                    phaseA = Math.Round(todayPeak?.peakWA ?? 0, 1),
-                    phaseB = Math.Round(todayPeak?.peakWB ?? 0, 1),
-                    phaseC = Math.Round(todayPeak?.peakWC ?? 0, 1)
+                    phaseA = Math.Round(Cap(todayPeak?.peakWA ?? 0, MaxPeakPowerW), 1),
+                    phaseB = Math.Round(Cap(todayPeak?.peakWB ?? 0, MaxPeakPowerW), 1),
+                    phaseC = Math.Round(Cap(todayPeak?.peakWC ?? 0, MaxPeakPowerW), 1)
                 }
             },
             month = new
             {
                 totalKWh = Math.Round(monthTotal, 4)
             },
-            limits = limits.Select(l => new
-            {
-                l.LimitType,
-                l.PeriodType,
-                l.MaxValue,
-                l.AlertThresholdPercent,
-                usagePercent = l.MaxValue > 0
-                    ? (l.PeriodType == "Monthly"
-                        ? Math.Round(monthTotal / l.MaxValue * 100, 1)
-                        : Math.Round(todayTotal / l.MaxValue * 100, 1))
-                    : 0
-            })
+            limits = limitViews
         });
     }
 
     [HttpGet("{centerId}/history")]
     public async Task<IActionResult> GetHistory(Guid centerId, int months = 12)
     {
+        if (!_currentUser.CanAccessCenter(centerId)) return Forbid();
+
         var center = await _db.Centers.FindAsync(centerId);
         if (center is null) return NotFound();
 
-        var device = await _db.Devices.Where(d => d.CenterId == centerId && d.IsActive)
-            .OrderBy(d => d.DisplayName).FirstOrDefaultAsync();
-        if (device is null)
+        if (months < 1) months = 1;
+        if (months > 60) months = 60; // bounded work
+
+        var deviceIds = await _db.Devices.AsNoTracking()
+            .Where(d => d.CenterId == centerId && d.IsActive)
+            .Select(d => d.DeviceId)
+            .Distinct()
+            .ToListAsync();
+        if (deviceIds.Count == 0)
             return NotFound(new { error = "مرکز فاقد دستگاه فعال است" });
 
-        var deviceId = device.DeviceId;
         var iranTz = TimeZoneInfo.FindSystemTimeZoneById("Iran Standard Time");
         var iranNow = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, iranTz);
-        var pc = new System.Globalization.PersianCalendar();
+        var pc = new PersianCalendar();
         var currentMonthStart = pc.ToDateTime(pc.GetYear(iranNow), pc.GetMonth(iranNow), 1, 0, 0, 0, 0);
 
-        var overallStart = TimeZoneInfo.ConvertTimeToUtc(pc.AddMonths(currentMonthStart, -(months - 1)), iranTz);
-        var allCons = await _db.EnergyConsumptions
-            .Where(e => e.DeviceId == deviceId && e.Timestamp >= overallStart)
+        var overallStart = TimeZoneInfo.ConvertTimeToUtc(
+            DateTime.SpecifyKind(pc.AddMonths(currentMonthStart, -(months - 1)), DateTimeKind.Unspecified), iranTz);
+
+        // Load once (bounded by the month window) instead of querying per month.
+        var allCons = await _db.EnergyConsumptions.AsNoTracking()
+            .Where(e => deviceIds.Contains(e.DeviceId) && e.Timestamp >= overallStart
+                        && e.DeltaA >= 0 && e.DeltaA <= EnergyDeltaEngine.MaxStoredRowKWh
+                        && e.DeltaB >= 0 && e.DeltaB <= EnergyDeltaEngine.MaxStoredRowKWh
+                        && e.DeltaC >= 0 && e.DeltaC <= EnergyDeltaEngine.MaxStoredRowKWh)
+            .Select(e => new { e.Timestamp, e.DeltaA, e.DeltaB, e.DeltaC })
             .ToListAsync();
 
         var monthlyData = new List<object>();
         for (int i = 0; i < months; i++)
         {
             var startIran = pc.AddMonths(currentMonthStart, -(months - 1 - i));
-            var start = TimeZoneInfo.ConvertTimeToUtc(startIran, iranTz);
-            var end = TimeZoneInfo.ConvertTimeToUtc(pc.AddMonths(startIran, 1), iranTz);
+            var start = TimeZoneInfo.ConvertTimeToUtc(
+                DateTime.SpecifyKind(startIran, DateTimeKind.Unspecified), iranTz);
+            var end = TimeZoneInfo.ConvertTimeToUtc(
+                DateTime.SpecifyKind(pc.AddMonths(startIran, 1), DateTimeKind.Unspecified), iranTz);
 
-            var totalKWh = allCons.Where(e => e.Timestamp >= start && e.Timestamp < end)
+            var totalKWh = allCons
+                .Where(e => e.Timestamp >= start && e.Timestamp < end)
                 .Sum(e => e.DeltaA + e.DeltaB + e.DeltaC);
 
             monthlyData.Add(new
@@ -143,4 +209,12 @@ public class ConsumptionController : ControllerBase
 
         return Ok(monthlyData);
     }
+
+    private Task<decimal> SumAsync(List<string> deviceIds, DateTime fromUtc)
+        => _db.EnergyConsumptions
+            .Where(e => deviceIds.Contains(e.DeviceId) && e.Timestamp >= fromUtc
+                        && e.DeltaA >= 0 && e.DeltaA <= EnergyDeltaEngine.MaxStoredRowKWh
+                        && e.DeltaB >= 0 && e.DeltaB <= EnergyDeltaEngine.MaxStoredRowKWh
+                        && e.DeltaC >= 0 && e.DeltaC <= EnergyDeltaEngine.MaxStoredRowKWh)
+            .SumAsync(e => e.DeltaA + e.DeltaB + e.DeltaC);
 }

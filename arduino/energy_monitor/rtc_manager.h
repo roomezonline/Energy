@@ -5,6 +5,7 @@
 #include <Wire.h>
 #include <RTClib.h>
 #include <time.h>
+#include <sys/time.h>
 
 #define RTC_SDA 18
 #define RTC_SCL 5
@@ -50,25 +51,44 @@ public:
 
     bool needsSync() const { return _needsSync; }
 
+    // -------------------------------------------------------------------------
+    //  Time sources
+    //
+    //  1. DS3231 (if present)  — accurate while powered; loses time on a
+    //                            battery-less power cut (OSF / lostPower()).
+    //  2. ESP32 software clock — set from *every* successful server publish and
+    //                            from NTP. Used when the RTC chip is missing or
+    //                            its register becomes unreadable mid-run.
+    //
+    //  A timestamp is only published when one of the two is known-valid; until
+    //  then getTimestamp() returns the 1970 sentinel and the server substitutes
+    //  its own UTC now. Because consumption is derived from the cumulative
+    //  counter, no energy is lost in that window.
+    // -------------------------------------------------------------------------
+
     void syncFromServer(int y, int M, int d, int h, int m, int s) {
-        if (!_ok) return;
-        _rtc.adjust(DateTime(y, M, d, h, m, s));
-        _needsSync = false;
-        Serial.printf("[RTC] Synced from server: %04d-%02d-%02dT%02d:%02d:%02d\n",
+        if (!_validCivil(y, M, d, h, m, s)) {
+            Serial.printf("[RTC] Rejected invalid server time %04d-%02d-%02dT%02d:%02d:%02d\n",
+                y, M, d, h, m, s);
+            return;
+        }
+        const time_t epoch = _civilToEpoch(y, M, d, h, m, s);
+        _applyEpoch(epoch, "server");
+        Serial.printf("[RTC] Synced from server: %04d-%02d-%02dT%02d:%02d:%02dZ\n",
             y, M, d, h, m, s);
     }
 
     void syncFromEpoch(time_t epoch) {
-        if (!_ok || epoch < 100000) return;
-        _rtc.adjust(DateTime(epoch));
-        _needsSync = false;
+        if (epoch < 1700000000) return;   // before 2023-10-01 -> bogus
+        _applyEpoch(epoch, "NTP");
         Serial.printf("[RTC] Synced from NTP, epoch=%lu\n", (unsigned long)epoch);
     }
 
-    // Fallback: sync RTC from SNTP when server is unreachable
-    // Blocks up to NTP_TIMEOUT_MS (15s). Call only when WiFi is connected.
+    // Fallback: sync from SNTP when the server is unreachable.
+    // Blocks up to NTP_TIMEOUT_MS (15s). Call only when WiFi is connected and
+    // the clock is still unknown.
     bool tryNtpSync() {
-        if (!_ok || !_needsSync) return false;
+        if (!_needsSync) return false;
 
         Serial.println("[RTC] NTP fallback: configuring SNTP...");
         configTime(0, 0, "pool.ntp.org", "time.google.com", "time.windows.com");
@@ -90,15 +110,34 @@ public:
         return false;
     }
 
+    // Best-known UTC epoch, or 0 when the time is unknown.
+    // The DS3231 is preferred; the ESP32 software clock (kept in sync from the
+    // server) is used when the chip is absent or returns an implausible value.
     time_t getEpoch() {
-        if (!_ok || _needsSync) return 0;
-        return _rtc.now().unixtime();
+        if (_ok && !_needsSync) {
+            const time_t rtcNow = _rtc.now().unixtime();
+            if (_isPlausibleEpoch(rtcNow)) return rtcNow;
+        }
+
+        time_t swNow;
+        time(&swNow);
+        if (_isPlausibleEpoch(swNow)) {
+            // The chip dropped out (I2C glitch / dead RTC): restore it from the
+            // software clock so the next boot does not start from 1970.
+            if (_ok && _needsSync) {
+                _rtc.adjust(DateTime((uint32_t)swNow));
+                _needsSync = false;
+            }
+            return swNow;
+        }
+        return 0;
     }
 
     // UTC timestamp (for JSON payload to server)
     String getTimestamp() {
-        if (!_ok || _needsSync) return "1970-01-01T00:00:00Z";
-        DateTime dt = _rtc.now();
+        const time_t epoch = getEpoch();
+        if (epoch <= 0) return "1970-01-01T00:00:00Z";
+        DateTime dt((uint32_t)epoch);
         char buf[24];
         snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
             dt.year(), dt.month(), dt.day(),
@@ -114,7 +153,6 @@ public:
 
     // Persian date + Iran time for display
     String getLocalDisplayString() {
-        if (!_ok) return "---";
         time_t localEpoch = getLocalEpoch();
         if (localEpoch < 100000) return "No time";
         DateTime dt((uint32_t)localEpoch);
@@ -128,7 +166,6 @@ public:
     }
 
     String getLocalDateString() {
-        if (!_ok) return "---";
         time_t localEpoch = getLocalEpoch();
         if (localEpoch < 100000) return "No time";
         DateTime dt((uint32_t)localEpoch);
@@ -139,7 +176,6 @@ public:
     }
 
     String getLocalTimeString() {
-        if (!_ok) return "--:--";
         time_t localEpoch = getLocalEpoch();
         if (localEpoch < 100000) return "--:--";
         DateTime dt((uint32_t)localEpoch);
@@ -156,6 +192,47 @@ public:
     bool isOk() const { return _ok; }
 
 private:
+    static bool _isPlausibleEpoch(time_t e) { return e >= 1700000000; }  // >= 2023-10-01
+
+    static bool _validCivil(int y, int M, int d, int h, int m, int s) {
+        return y >= 2024 && y <= 2035 && M >= 1 && M <= 12 && d >= 1 && d <= 31 &&
+               h >= 0 && h <= 23 && m >= 0 && m <= 59 && s >= 0 && s <= 59;
+    }
+
+    static time_t _civilToEpoch(int y, int M, int d, int h, int m, int s) {
+        return DateTime((uint16_t)y, (uint8_t)M, (uint8_t)d,
+                        (uint8_t)h, (uint8_t)m, (uint8_t)s).unixtime();
+    }
+
+    // Apply one authoritative UTC instant to both time sources.
+    void _applyEpoch(time_t epoch, const char* source) {
+        if (!_isPlausibleEpoch(epoch)) return;
+
+        // Keep the ESP32 software clock correct on every sync. It is the only
+        // time source when no DS3231 is fitted, and it keeps timestamps valid
+        // if the RTC chip fails while the device is running.
+        struct timeval tv;
+        tv.tv_sec = epoch;
+        tv.tv_usec = 0;
+        settimeofday(&tv, nullptr);
+
+        if (_ok) {
+            const time_t rtcNow = _rtc.now().unixtime();
+            const long drift = (long)epoch - (long)rtcNow;
+
+            // Rewrite the RTC only when its value is unusable or has drifted
+            // more than a few seconds (network latency / second truncation).
+            if (_needsSync || !_isPlausibleEpoch(rtcNow) || drift < -3 || drift > 3) {
+                _rtc.adjust(DateTime((uint32_t)epoch));
+                if (!_isPlausibleEpoch(rtcNow) || drift < -60 || drift > 60) {
+                    Serial.printf("[RTC] Clock corrected by %ld s from %s\n", drift, source);
+                }
+            }
+        }
+
+        _needsSync = false;
+    }
+
     struct JalaliDate { int year, month, day; };
 
     static JalaliDate _gregToJalali(int gy, int gm, int gd) {

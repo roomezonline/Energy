@@ -24,4 +24,18 @@ public class EnergySnapshot
     public decimal Frequency { get; set; }
     public decimal Temperature { get; set; }
     public decimal TotalPower { get; set; }
+
+    /// <summary>
+    /// Hash of the previous accepted snapshot of the same device (null for the first one).
+    /// Together with <see cref="RecordHash"/> this forms a per-device chain: changing,
+    /// deleting or inserting any stored reading breaks the chain at that point.
+    /// Legacy rows written before chaining existed are null and are reported as such.
+    /// </summary>
+    public string? PrevHash { get; set; }
+
+    /// <summary>
+    /// SHA-256 over the canonical form of this row's measured values plus
+    /// <see cref="PrevHash"/>. See <c>SnapshotChainEngine</c>.
+    /// </summary>
+    public string? RecordHash { get; set; }
 }

@@ -34,6 +34,7 @@ bool              _wifiWasConnected = false;
 bool              _lastOverheat = false;
 bool              _lastHttpOk = false;
 unsigned long     _blueBlinkUntil = 0;
+unsigned long     _lastTimeRetry = 0;      // last NTP fallback attempt while unsynced
 bool              _resetExecuted = false;   // one-shot: don't re-run the server reset
 bool              _resetAckPending = false; // keep acking until the server clears the flag
 
@@ -342,9 +343,19 @@ void loop() {
 
         alarmManager.checkAlarms(_liveData, configManager);
 
-        energyTracker.update(0, _liveData.phaseA.energy);
-        energyTracker.update(1, _liveData.phaseB.energy);
-        energyTracker.update(2, _liveData.phaseC.energy);
+        // Feed only readings that were actually obtained from the meter. The
+        // tracker ignores disconnected samples, so a preserved (stale) energy
+        // value can never be mistaken for a counter jump.
+        energyTracker.update(0, _liveData.phaseA.energy, _liveData.phaseA.connected);
+        energyTracker.update(1, _liveData.phaseB.energy, _liveData.phaseB.connected);
+        energyTracker.update(2, _liveData.phaseC.energy, _liveData.phaseC.connected);
+
+        // Publish the tracker's monotonic, calibrated cumulative counter — not
+        // the raw PZEM register. The server derives consumption from successive
+        // values, so this is the only quantity that may be sent as "energy".
+        _liveData.phaseA.energy = energyTracker.energy(0);
+        _liveData.phaseB.energy = energyTracker.energy(1);
+        _liveData.phaseC.energy = energyTracker.energy(2);
     }
 
     
@@ -354,6 +365,19 @@ void loop() {
     }
 
     _wifiWasConnected = true;
+
+    // If the clock is still unknown and the server cannot be reached, retry NTP
+    // every 5 minutes. (When the server *is* reachable, the next successful
+    // publish returns serverTime and fixes the clock — no NTP needed.)
+    // A blocking attempt is harmless for energy: the PZEM counter keeps
+    // counting and the tracker recovers the increment on the next read.
+    if (rtcManager.needsSync() && !_lastHttpOk &&
+        (millis() - _lastTimeRetry >= 300000UL)) {
+        _lastTimeRetry = millis();
+        LOGD("[MAIN] Clock unknown + server unreachable — retrying NTP\n");
+        rtcManager.tryNtpSync();
+    }
+
     unsigned long interval = configManager.getPublishIntervalMs();
     unsigned long retryInterval = min((unsigned long)3000, interval); // fast retry on failure
     if (now - lastPublish >= (_lastHttpOk ? interval : retryInterval)) {
@@ -370,7 +394,7 @@ void loop() {
         String json = _liveData.toJson();
 
         String responseBody;
-        bool ok = httpClient.postData(g_deviceId, json, responseBody);
+        bool ok = httpClient.postData(g_deviceId, json, responseBody, configManager.getApiKey());
         wifiManager.loop();
 
         _lastHttpOk = ok;

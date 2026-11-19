@@ -12,6 +12,10 @@
         <div class="rpt-top-l">
             <span class="rpt-icon">📊</span>
             <h2 class="rpt-title">گزارش‌ها</h2>
+            @if (_loaded && _dailyData != null && _dailyData.Count > 0)
+            {
+                <span class="rpt-count">@_dailyData.Count روز</span>
+            }
         </div>
         <div class="rpt-top-r">
             <button class="rpt-btn rpt-btn-help" @onclick="() => _showHelp = true" title="راهنما">❓</button>
@@ -35,12 +39,30 @@
             <div class="rpt-filters-row">
                 <div class="rpt-fg">
                     <label class="rpt-fl">مرکز</label>
-                    <select class="rpt-fi" value="@_selectedCenterId" @onchange="OnCenterChange">
+                    <select class="rpt-fi" value="@(_selectedCenterId == Guid.Empty ? "" : _selectedCenterId.ToString())" @onchange="OnCenterChange">
+                        <option value="">انتخاب کنید</option>
                         @foreach (var c in _centers)
                         {
                             <option value="@c.Id">@c.Name</option>
                         }
                     </select>
+                </div>
+                <div class="rpt-fg">
+                    <label class="rpt-fl">دستگاه</label>
+                    @if (_loadingDevices)
+                    {
+                        <div class="rpt-dev-loading"><span class="rpt-spinner-sm"></span> در حال دریافت...</div>
+                    }
+                    else
+                    {
+                        <select class="rpt-fi" value="@_selectedDeviceId" @onchange="OnDeviceChange">
+                            <option value="">همه دستگاه‌ها</option>
+                            @foreach (var d in _devices)
+                            {
+                                <option value="@d.DeviceId">@d.DisplayName</option>
+                            }
+                        </select>
+                    }
                 </div>
                 <div class="rpt-fg">
                     <label class="rpt-fl">از تاریخ</label>
@@ -71,7 +93,23 @@
                 <div class="rpt-empty-hint">@_error</div>
             </div>
         }
-        else if (_loaded && (_dailyData == null || _dailyData.Count == 0))
+        else if (_selectedCenterId == Guid.Empty)
+        {
+            <div class="rpt-empty">
+                <div class="rpt-empty-icon">🏢</div>
+                <div class="rpt-empty-title">مرکزی انتخاب نشده</div>
+                <div class="rpt-empty-hint">ابتدا از لیست بالا یک مرکز انتخاب کنید</div>
+            </div>
+        }
+        else if (!_loaded)
+        {
+            <div class="rpt-empty">
+                <div class="rpt-empty-icon">📊</div>
+                <div class="rpt-empty-title">گزارشی بارگذاری نشده</div>
+                <div class="rpt-empty-hint">مرکز و بازه زمانی را انتخاب کرده و روی «نمایش گزارش» کلیک کنید</div>
+            </div>
+        }
+        else if (_dailyData == null || _dailyData.Count == 0)
         {
             <div class="rpt-empty">
                 <div class="rpt-empty-icon">📭</div>
@@ -79,7 +117,7 @@
                 <div class="rpt-empty-hint">برای بازه انتخابی هیچ مصرفی ثبت نشده است</div>
             </div>
         }
-        else if (_dailyData != null && _dailyData.Count > 0)
+        else
         {
             <div class="rpt-kpis">
                 <div class="rpt-kpi">
@@ -119,7 +157,7 @@
                     <h3>روند مصرف روزانه</h3>
                     <span class="rpt-card-hdr-unit">kWh</span>
                 </div>
-                <div class="rpt-chart-wrap">
+                <div class="rpt-chart-wrap" style="height:300px">
                     <canvas id="rptDailyChart"></canvas>
                 </div>
             </div>
@@ -222,7 +260,7 @@
                 </div>
                 @if (_monthlyData != null && _monthlyData.Count > 0)
                 {
-                    <div class="rpt-chart-wrap" style="height:200px">
+                    <div class="rpt-chart-wrap" style="height:220px">
                         <canvas id="rptMonthlyChart"></canvas>
                     </div>
                 }
@@ -260,7 +298,7 @@
                         </div>
                     </div>
                 </div>
-                <button class="rpt-btn rpt-btn-secondary" @onclick="Compare" disabled="@_loadingCompare">
+                <button class="rpt-btn rpt-btn-secondary" @onclick="Compare" disabled="@_loadingCompare" style="margin:0 16px 12px">
                     @(_loadingCompare ? "..." : "مقایسه کن")
                 </button>
 
@@ -273,12 +311,12 @@
                         <div class="rpt-cmp-row">
                             <span>بازه اول</span>
                             <span class="rpt-cmp-val">@_comparisonData.period1.totalKWh.ToString("N1")</span>
-                            <span class="rpt-cmp-val">@(_comparisonData.period1.totalKWh / _dayCount > 0 ? (_comparisonData.period1.totalKWh / _dayCount).ToString("N1") : "—")</span>
+                            <span class="rpt-cmp-val">@(_comparisonDayCount1 > 0 ? (_comparisonData.period1.totalKWh / _comparisonDayCount1).ToString("N1") : "—")</span>
                         </div>
                         <div class="rpt-cmp-row">
                             <span>بازه دوم</span>
                             <span class="rpt-cmp-val">@_comparisonData.period2.totalKWh.ToString("N1")</span>
-                            <span class="rpt-cmp-val">@(_comparisonData.period2.totalKWh / _dayCount > 0 ? (_comparisonData.period2.totalKWh / _dayCount).ToString("N1") : "—")</span>
+                            <span class="rpt-cmp-val">@(_comparisonDayCount2 > 0 ? (_comparisonData.period2.totalKWh / _comparisonDayCount2).ToString("N1") : "—")</span>
                         </div>
                         <div class="rpt-cmp-row rpt-cmp-total">
                             <span>تفاوت</span>
@@ -321,7 +359,6 @@
     }
 </div>
 
-@* Help modal *@
 @if (_showHelp)
 {
     <div class="rpt-overlay" @onclick="() => _showHelp = false">
@@ -332,10 +369,11 @@
                 <button class="rpt-mh-x" @onclick="() => _showHelp = false">&times;</button>
             </div>
             <div class="rpt-mb">
-                <p class="rpt-mb-intro"><strong>گزارش‌ها</strong> مصرف انرژی را بر اساس مرکز و بازه زمانی نمایش می‌دهند.</p>
+                <p class="rpt-mb-intro"><strong>گزارش‌ها</strong> مصرف انرژی را بر اساس مرکز، دستگاه و بازه زمانی نمایش می‌دهند.</p>
                 <div class="rpt-mb-step"><span class="rpt-step-n">۱</span><span>مرکز مورد نظر را انتخاب کنید.</span></div>
-                <div class="rpt-mb-step"><span class="rpt-step-n">۲</span><span>بازه زمانی (از تاریخ / تا تاریخ) را انتخاب کنید.</span></div>
-                <div class="rpt-mb-step"><span class="rpt-step-n">۳</span><span>روی دکمه جستجو کلیک کنید تا گزارش نمایش داده شود.</span></div>
+                <div class="rpt-mb-step"><span class="rpt-step-n">۲</span><span>دستگاه را انتخاب کنید (یا «همه دستگاه‌ها»).</span></div>
+                <div class="rpt-mb-step"><span class="rpt-step-n">۳</span><span>بازه زمانی (از تاریخ / تا تاریخ) را انتخاب کنید.</span></div>
+                <div class="rpt-mb-step"><span class="rpt-step-n">۴</span><span>روی «نمایش گزارش» کلیک کنید تا نتایج نمایش داده شود.</span></div>
                 <div class="rpt-mb-tip">💡 می‌توانید گزارش را به صورت CSV خروجی بگیرید.</div>
             </div>
             <div class="rpt-mf">
@@ -348,7 +386,9 @@
 @code {
     private List<CenterRef> _centers = new();
     private Guid _selectedCenterId;
-    private bool _loading, _loaded, _loadingCompare, _showHelp;
+    private List<DeviceInfoDto> _devices = new();
+    private string _selectedDeviceId = "";
+    private bool _loading, _loaded, _loadingCompare, _loadingDevices, _showHelp;
     private string _rptFrom = "", _rptTo = "";
     private string? _error;
     private int _currentYear, _selectedYear;
@@ -363,7 +403,11 @@
     private double _totalKWh, _avgDaily, _peakDayKWh;
     private string _peakDayDate = "";
     private int _dayCount;
-    private bool _chartScriptsLoaded;
+    private int _comparisonDayCount1;
+    private int _comparisonDayCount2;
+
+    private bool _needsDailyChartRender;
+    private bool _needsMonthlyChartRender;
 
     protected override async Task OnInitializedAsync()
     {
@@ -373,40 +417,65 @@
             var allowed = Auth.CurrentUser.CenterIds;
             _centers = _centers.Where(c => allowed.Contains(c.Id)).ToList();
         }
-        if (_centers.Count > 0) { _selectedCenterId = _centers[0].Id; } else { _error = "هیچ مرکزی یافت نشد"; _loaded = true; }
+        if (_centers.Count == 0) { _error = "هیچ مرکزی یافت نشد"; _loaded = true; }
     }
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
-        if (firstRender && !_chartScriptsLoaded)
+        if (firstRender)
         {
-            try { await JS.InvokeVoidAsync("eval",
-                @"function loadScript(a){return new Promise(function(b,c){var d=document.createElement('script');d.src=a;d.onload=b;d.onerror=c;document.head.appendChild(d)})}
-                  loadScript('js/chart.umd.min.js').then(function(){return loadScript('js/charts.js')}).then(function(){window._chartReady=true}).catch(function(){});"); } catch { }
-            _chartScriptsLoaded = true;
-            await Task.Delay(500);
-
-            var pc = new PersianCalendar();
-            var iranTz = TimeZoneInfo.FindSystemTimeZoneById("Asia/Tehran");
-            var iranNow = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, iranTz);
-            _currentYear = pc.GetYear(iranNow);
-            _selectedYear = _currentYear;
-            _rptFrom = $"{_currentYear:D4}/01/01";
-            _rptTo = $"{pc.GetYear(iranNow):D4}/{pc.GetMonth(iranNow):D2}/{pc.GetDayOfMonth(iranNow):D2}";
-            _cmpFrom1 = _rptFrom;
-            _cmpTo1 = _rptTo;
-            _cmpFrom2 = $"{_currentYear - 1:D4}/01/01";
-            _cmpTo2 = $"{_currentYear - 1:D4}/12/29";
-            StateHasChanged();
-            try { await JS.InvokeVoidAsync("initJalaliDatepicker"); } catch { }
-            if (_centers.Count > 0) await LoadData();
+            try
+            {
+                var pc = new PersianCalendar();
+                var iranNow = DateTime.UtcNow.AddHours(3).AddMinutes(30);
+                _currentYear = pc.GetYear(iranNow);
+                _selectedYear = _currentYear;
+                _rptFrom = $"{_currentYear:D4}/01/01";
+                _rptTo = $"{pc.GetYear(iranNow):D4}/{pc.GetMonth(iranNow):D2}/{pc.GetDayOfMonth(iranNow):D2}";
+                _cmpFrom1 = _rptFrom;
+                _cmpTo1 = _rptTo;
+                _cmpFrom2 = $"{_currentYear - 1:D4}/01/01";
+                _cmpTo2 = $"{_currentYear - 1:D4}/12/29";
+                StateHasChanged();
+                await JS.InvokeVoidAsync("initJalaliDatepicker");
+            }
+            catch { }
         }
     }
 
     private async Task OnCenterChange(ChangeEventArgs e)
     {
-        _selectedCenterId = Guid.Parse(e.Value?.ToString() ?? "");
-        await LoadData();
+        var val = e.Value?.ToString() ?? "";
+        if (string.IsNullOrEmpty(val))
+        {
+            _selectedCenterId = Guid.Empty;
+            _selectedDeviceId = "";
+            _devices = new();
+            _dailyData = null; _peakData = null; _monthlyData = null; _comparisonData = null;
+            _loaded = false; _error = null;
+            StateHasChanged();
+            return;
+        }
+
+        _selectedCenterId = Guid.Parse(val);
+        _selectedDeviceId = "";
+        _devices = new();
+        _dailyData = null; _peakData = null; _monthlyData = null; _comparisonData = null;
+        _loaded = false; _error = null;
+        _loadingDevices = true;
+        StateHasChanged();
+        try
+        {
+            _devices = await Http.GetFromJsonAsync<List<DeviceInfoDto>>($"api/v2/devices/by-center/{_selectedCenterId}") ?? new();
+        }
+        catch { }
+        _loadingDevices = false;
+        StateHasChanged();
+    }
+
+    private void OnDeviceChange(ChangeEventArgs e)
+    {
+        _selectedDeviceId = e.Value?.ToString() ?? "";
     }
 
     private async Task OnYearChange(ChangeEventArgs e)
@@ -422,6 +491,12 @@
         await LoadMonthly();
     }
 
+    private string BuildUrl(string endpoint)
+    {
+        var devParam = string.IsNullOrEmpty(_selectedDeviceId) ? "" : $"&deviceId={_selectedDeviceId}";
+        return $"api/v2/reports/{_selectedCenterId}/{endpoint}{devParam}";
+    }
+
     private async Task LoadData()
     {
         _error = null;
@@ -434,9 +509,11 @@
             var to = await JS.InvokeAsync<string>("getDateInput", "rptTo");
             if (string.IsNullOrEmpty(from)) from = _rptFrom;
             if (string.IsNullOrEmpty(to)) to = _rptTo;
-            var url = $"api/v2/reports/{_selectedCenterId}/daily?from={from}&to={to}";
-            _dailyData = await Http.GetFromJsonAsync<List<DailyItem>>(url);
-            _peakData = await Http.GetFromJsonAsync<PeakItem>($"api/v2/reports/{_selectedCenterId}/peak?from={from}&to={to}");
+            var devParam = string.IsNullOrEmpty(_selectedDeviceId) ? "" : $"&deviceId={_selectedDeviceId}";
+            var dateParams = $"from={from}&to={to}";
+
+            _dailyData = await Http.GetFromJsonAsync<List<DailyItem>>($"api/v2/reports/{_selectedCenterId}/daily?{dateParams}{devParam}");
+            _peakData = await Http.GetFromJsonAsync<PeakItem>($"api/v2/reports/{_selectedCenterId}/peak?{dateParams}{devParam}");
             _loaded = true;
 
             if (_dailyData != null && _dailyData.Count > 0)
@@ -449,34 +526,30 @@
                 _peakDayDate = peak.date;
             }
 
-            StateHasChanged();
+            _loading = false;
+            await InvokeAsync(StateHasChanged);
             if (_dailyData != null && _dailyData.Count > 0)
             {
-                await Task.Delay(50);
                 await RenderDailyChart();
                 await LoadMonthly();
             }
         }
-        catch (Exception ex) { _error = ex.Message; _loaded = true; }
-        _loading = false; StateHasChanged();
+        catch (Exception ex) { _error = ex.Message; _loaded = true; _loading = false; StateHasChanged(); return; }
+        _loading = false;
+        StateHasChanged();
     }
 
     private async Task RenderDailyChart()
     {
-        try { await JS.InvokeVoidAsync("eval", "window._chartReady ? true : null"); } catch { return; }
+        if (_dailyData == null || _dailyData.Count == 0) return;
 
         var labels = _dailyData.Select(d => d.date.Substring(5)).ToArray();
-        var totalDs = _dailyData.Select(d => d.totalKWh).ToArray();
-        var phaseADs = _dailyData.Select(d => d.phaseAKWh).ToArray();
-        var phaseBDs = _dailyData.Select(d => d.phaseBKWh).ToArray();
-        var phaseCDs = _dailyData.Select(d => d.phaseCKWh).ToArray();
-
         var datasets = new object[]
         {
-            new { label = "جمع کل", data = totalDs },
-            new { label = "فاز A", data = phaseADs },
-            new { label = "فاز B", data = phaseBDs },
-            new { label = "فاز C", data = phaseCDs }
+            new { label = "جمع کل", data = _dailyData.Select(d => d.totalKWh).ToArray() },
+            new { label = "فاز A", data = _dailyData.Select(d => d.phaseAKWh).ToArray() },
+            new { label = "فاز B", data = _dailyData.Select(d => d.phaseBKWh).ToArray() },
+            new { label = "فاز C", data = _dailyData.Select(d => d.phaseCKWh).ToArray() }
         };
         try { await JS.InvokeVoidAsync("createOrUpdateChart", "rptDailyChart", labels, datasets, "kWh"); } catch { }
     }
@@ -487,13 +560,13 @@
         _monthlyData = null; StateHasChanged();
         try
         {
-            var url = $"api/v2/reports/{_selectedCenterId}/monthly?year={_selectedYear}";
+            var devParam = string.IsNullOrEmpty(_selectedDeviceId) ? "" : $"&deviceId={_selectedDeviceId}";
+            var url = $"api/v2/reports/{_selectedCenterId}/monthly?year={_selectedYear}{devParam}";
             if (_compareYear.HasValue) url += $"&compareTo={_compareYear.Value}";
             _monthlyData = await Http.GetFromJsonAsync<List<MonthlyItem>>(url);
             StateHasChanged();
             if (_monthlyData != null && _monthlyData.Count > 0)
             {
-                await Task.Delay(50);
                 await RenderMonthlyChart();
             }
         }
@@ -502,19 +575,15 @@
 
     private async Task RenderMonthlyChart()
     {
-        try { await JS.InvokeVoidAsync("eval", "window._chartReady ? true : null"); } catch { return; }
+        if (_monthlyData == null || _monthlyData.Count == 0) return;
 
         var monthNames = new[] { "فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور", "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند" };
         var labels = _monthlyData.Select(m => monthNames[m.month - 1]).ToArray();
-        var currentDs = _monthlyData.Select(m => m.totalKWh).ToArray();
-
-        var datasets = new List<object> { new { label = _selectedYear.ToString(), data = currentDs } };
+        var datasets = new List<object> { new { label = _selectedYear.ToString(), data = _monthlyData.Select(m => m.totalKWh).ToArray() } };
         if (_compareYear.HasValue && _monthlyData.Any(m => m.compareToKWh.HasValue))
         {
-            var compareDs = _monthlyData.Select(m => m.compareToKWh ?? 0).ToArray();
-            datasets.Add(new { label = _compareYear.Value.ToString(), data = compareDs });
+            datasets.Add(new { label = _compareYear.Value.ToString(), data = _monthlyData.Select(m => m.compareToKWh ?? 0).ToArray() });
         }
-
         try { await JS.InvokeVoidAsync("createOrUpdateChart", "rptMonthlyChart", labels, datasets.ToArray(), "kWh"); } catch { }
     }
 
@@ -531,11 +600,30 @@
             if (string.IsNullOrEmpty(t1)) t1 = _cmpTo1;
             if (string.IsNullOrEmpty(f2)) f2 = _cmpFrom2;
             if (string.IsNullOrEmpty(t2)) t2 = _cmpTo2;
-            var url = $"api/v2/reports/{_selectedCenterId}/comparison?from1={f1}&to1={t1}&from2={f2}&to2={t2}";
+            var devParam = string.IsNullOrEmpty(_selectedDeviceId) ? "" : $"&deviceId={_selectedDeviceId}";
+            var url = $"api/v2/reports/{_selectedCenterId}/comparison?from1={f1}&to1={t1}&from2={f2}&to2={t2}{devParam}";
             _comparisonData = await Http.GetFromJsonAsync<ComparisonData>(url);
+
+            _comparisonDayCount1 = CountDays(f1, t1);
+            _comparisonDayCount2 = CountDays(f2, t2);
         }
         catch { }
         _loadingCompare = false; StateHasChanged();
+    }
+
+    private static int CountDays(string from, string to)
+    {
+        try
+        {
+            var pc = new PersianCalendar();
+            var fromParts = from.Split('/');
+            var toParts = to.Split('/');
+            if (fromParts.Length != 3 || toParts.Length != 3) return 0;
+            var fromDate = pc.ToDateTime(int.Parse(fromParts[0]), int.Parse(fromParts[1]), int.Parse(fromParts[2]), 0, 0, 0, 0);
+            var toDate = pc.ToDateTime(int.Parse(toParts[0]), int.Parse(toParts[1]), int.Parse(toParts[2]), 0, 0, 0, 0);
+            return Math.Max(1, (toDate - fromDate).Days + 1);
+        }
+        catch { return 0; }
     }
 
     private async Task ExportCsv()
@@ -546,13 +634,15 @@
             var to = await JS.InvokeAsync<string>("getDateInput", "rptTo");
             if (string.IsNullOrEmpty(from)) from = _rptFrom;
             if (string.IsNullOrEmpty(to)) to = _rptTo;
-            var bytes = await Http.GetByteArrayAsync($"api/v2/reports/{_selectedCenterId}/export?from={from}&to={to}");
+            var devParam = string.IsNullOrEmpty(_selectedDeviceId) ? "" : $"&deviceId={_selectedDeviceId}";
+            var bytes = await Http.GetByteArrayAsync($"api/v2/reports/{_selectedCenterId}/export?from={from}&to={to}{devParam}");
             await JS.InvokeVoidAsync("downloadFile", $"consumption_{_selectedCenterId}.csv", "text/csv", bytes);
         }
         catch { }
     }
 
     public class CenterRef { public Guid Id { get; set; } public string Name { get; set; } = ""; }
+    public class DeviceInfoDto { public string DeviceId { get; set; } = ""; public string DisplayName { get; set; } = ""; public bool IsActive { get; set; } }
     public class DailyItem { public string date { get; set; } = ""; public double totalKWh { get; set; } public double phaseAKWh { get; set; } public double phaseBKWh { get; set; } public double phaseCKWh { get; set; } }
     public class MonthlyItem { public int month { get; set; } public int year { get; set; } public double totalKWh { get; set; } public double? compareToKWh { get; set; } }
     public class PeakItem { public double peakKWh { get; set; } public string peakDate { get; set; } = ""; public int peakHour { get; set; } }
@@ -569,6 +659,7 @@
 .rpt-top-l{display:flex;align-items:center;gap:10px}
 .rpt-icon{font-size:24px}
 .rpt-title{font-size:18px;font-weight:800;color:var(--text);margin:0}
+.rpt-count{font-size:11px;font-weight:600;color:var(--text-secondary);background:var(--bg);padding:2px 10px;border-radius:20px}
 .rpt-top-r{display:flex;gap:8px}
 .rpt-btn{display:inline-flex;align-items:center;gap:6px;padding:10px 18px;border-radius:10px;font-size:13px;font-weight:600;border:none;cursor:pointer;transition:all .2s;font-family:var(--font);white-space:nowrap;text-decoration:none}
 .rpt-btn:active{transform:scale(.95)}
@@ -606,6 +697,8 @@
 .rpt-fl{display:block;font-size:12px;font-weight:600;color:var(--text-secondary);margin-bottom:4px}
 .rpt-fi{width:100%;padding:8px 12px;border:1px solid var(--border);border-radius:10px;background:var(--bg-card);color:var(--text);font-size:13px;outline:none;transition:border-color .2s;font-family:var(--font)}
 .rpt-fi:focus{border-color:var(--blue);box-shadow:0 0 0 3px var(--blue-glow)}
+.rpt-dev-loading{display:flex;align-items:center;gap:8px;padding:8px 12px;border:1px solid var(--border);border-radius:10px;background:var(--bg-card);color:var(--text-secondary);font-size:13px;font-family:var(--font)}
+.rpt-dev-loading .rpt-spinner-sm{border:2px solid var(--border);border-top-color:var(--blue);width:14px;height:14px;animation:rpt-spin-l .7s linear infinite}
 
 /* Empty state */
 .rpt-empty{text-align:center;padding:60px 20px}

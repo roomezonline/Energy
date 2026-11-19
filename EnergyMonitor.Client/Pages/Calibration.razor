@@ -1,0 +1,1253 @@
+@page "/calibration"
+@using System.Globalization
+@using System.Net.Http.Json
+@inject HttpClient Http
+@inject AuthService Auth
+@inject ToastService Toast
+
+@if (!Auth.IsInRole("Admin"))
+{
+    <div class="cal-denied">
+        <div class="cal-denied-ico">🔒</div>
+        <h3>دسترسی محدود</h3>
+        <p>تأیید کالیبراسیون تنها توسط مدیر سامانه انجام می‌شود.</p>
+        <a href="/dashboard" class="cal-back">← بازگشت به داشبورد</a>
+    </div>
+}
+else
+{
+    <div class="cal-container">
+
+        <div class="cal-top">
+            <div class="cal-top-l">
+                <span class="cal-ico">🔐</span>
+                <div>
+                    <h2 class="cal-title">کالیبراسیون کنتور</h2>
+                    <p class="cal-sub">
+                        تطابق شمارش انرژی دستگاه با یک کنتور مرجع، در یک بازهٔ مشخص و با عددی که
+                        <b>خودِ سرور</b> از داده‌های ثبت‌شده محاسبه می‌کند. تا این تأیید انجام نشود،
+                        برای دستگاه صورتحساب صادر نمی‌شود.
+                    </p>
+                </div>
+            </div>
+            <div class="cal-top-r">
+                <div class="cal-server-clock">
+                    <span class="cal-server-clock-l">زمان سرور (UTC)</span>
+                    <span class="cal-server-clock-v ltr">@ServerClockText</span>
+                </div>
+                <button class="cal-btn cal-btn--ghost" @onclick="LoadAll" disabled="@_loading">↻ بازخوانی</button>
+            </div>
+        </div>
+
+        @if (_summary is not null)
+        {
+            <div class="cal-stats">
+                <div class="cal-stat">
+                    <div class="cal-stat-v">@Fa(_summary.TotalDevices.ToString())</div>
+                    <div class="cal-stat-l">کل دستگاه‌ها</div>
+                </div>
+                <div class="cal-stat cal-stat--ok">
+                    <div class="cal-stat-v">@Fa(_summary.Billable.ToString())</div>
+                    <div class="cal-stat-l">کالیبراسیون معتبر (قابل صورتحساب)</div>
+                </div>
+                <div class="cal-stat cal-stat--bad">
+                    <div class="cal-stat-v">@Fa(_summary.Uncalibrated.ToString())</div>
+                    <div class="cal-stat-l">بدون تأیید (غیرقابل صورتحساب)</div>
+                </div>
+                @if (_summary.Expired > 0)
+                {
+                    <div class="cal-stat cal-stat--warn">
+                        <div class="cal-stat-v">@Fa(_summary.Expired.ToString())</div>
+                        <div class="cal-stat-l">کالیبراسیون منقضی (غیرقابل صورتحساب)</div>
+                    </div>
+                }
+                <div class="cal-stat cal-stat--warn">
+                    <div class="cal-stat-v">@Fa(_summary.WithoutApiKey.ToString())</div>
+                    <div class="cal-stat-l">بدون کلید API</div>
+                </div>
+            </div>
+
+            @if (_summary.Uncalibrated > 0)
+            {
+                <div class="cal-banner cal-banner--warn">
+                    <span>⚠</span>
+                    <span>
+                        <b>@Fa(_summary.Uncalibrated.ToString())</b> دستگاه کالیبراسیون تأییدشده ندارد؛
+                        صورتحساب این دستگاه‌ها مسدود است.
+                    </span>
+                </div>
+            }
+            @if (_summary.Expired > 0)
+            {
+                <div class="cal-banner cal-banner--warn">
+                    <span>⏳</span>
+                    <span>
+                        <b>@Fa(_summary.Expired.ToString())</b> دستگاه کالیبراسیون منقضی دارد؛ تا کالیبراسیون
+                        مجدد، صورتحساب آن‌ها مسدود است.
+                    </span>
+                </div>
+            }
+            @if (_summary.WithoutApiKey > 0)
+            {
+                <div class="cal-banner cal-banner--info">
+                    <span>🔑</span>
+                    <span>
+                        <b>@Fa(_summary.WithoutApiKey.ToString())</b> دستگاه کلید API ندارد؛ با فعال بودن
+                        احراز هویت دستگاه، داده‌ای از آن‌ها پذیرفته نمی‌شود. کلید را از صفحهٔ
+                        <a href="/devices">مدیریت دستگاه‌ها</a> صادر کنید.
+                    </span>
+                </div>
+            }
+        }
+
+        <div class="cal-grid">
+
+            @* ── Device list ── *@
+            <aside class="cal-side">
+                <div class="cal-side-head">
+                    <input class="cal-search" type="search" placeholder="جست‌وجوی نام یا کد دستگاه…"
+                           @bind="_search" @bind:event="oninput" />
+                    <div class="cal-filter">
+                        <button type="button" class="cal-chip @(_filter == "all" ? "on" : "")" @onclick='() => _filter = "all"'>همه</button>
+                        <button type="button" class="cal-chip @(_filter == "todo" ? "on" : "")" @onclick='() => _filter = "todo"'>تأییدنشده</button>
+                        <button type="button" class="cal-chip @(_filter == "ok" ? "on" : "")" @onclick='() => _filter = "ok"'>کالیبره</button>
+                    </div>
+                </div>
+                <div class="cal-list">
+                    @if (_loading)
+                    {
+                        <div class="cal-empty">در حال بارگذاری…</div>
+                    }
+                    else
+                    {
+                        @foreach (var d in FilteredDevices)
+                        {
+                            <button type="button" class="cal-item @(d.Id == _selectedId ? "on" : "")" @onclick="() => SelectDevice(d)">
+                                <div class="cal-item-main">
+                                    <div class="cal-item-name">@d.DisplayName</div>
+                                    <div class="cal-item-meta">
+                                        <span class="ltr">@d.DeviceId</span>
+                                        @if (!string.IsNullOrEmpty(d.CenterName))
+                                        {
+                                            <span> · @d.CenterName</span>
+                                        }
+                                    </div>
+                                </div>
+                                @if (IsExpired(d))
+                                {
+                                    <span class="cal-badge cal-badge--warn">منقضی</span>
+                                }
+                                else
+                                {
+                                    <span class="cal-badge @(d.IsCalibrated ? "cal-badge--ok" : "cal-badge--todo")">
+                                        @(d.IsCalibrated ? "کالیبره" : "تأییدنشده")
+                                    </span>
+                                }
+                            </button>
+                        }
+                        @if (!FilteredDevices.Any())
+                        {
+                            <div class="cal-empty">دستگاهی مطابق جست‌وجو پیدا نشد.</div>
+                        }
+                    }
+                </div>
+            </aside>
+
+            @* ── Selected device ── *@
+            <section class="cal-main">
+                @if (_selected is null)
+                {
+                    <div class="cal-empty cal-empty--big">
+                        یک دستگاه را از فهرست انتخاب کنید تا بازهٔ کالیبراسیون بررسی و تأیید شود.
+                    </div>
+                }
+                else
+                {
+                    <div class="cal-card">
+                        <div class="cal-card-head">
+                            <div>
+                                <h3 class="cal-dev-name">
+                                    @_selected.DisplayName
+                                    <span class="cal-dev-code ltr">@_selected.DeviceId</span>
+                                </h3>
+                                <div class="cal-dev-meta">
+                                    <span>مرکز: @(string.IsNullOrEmpty(_selected.CenterName) ? "—" : _selected.CenterName)</span>
+                                    <span>فاز: @Fa(_selected.PhaseCount.ToString())</span>
+                                    <span>آخرین ارسال: @IranLocalText(_selected.LastSeenAt)</span>
+                                    <span class="@(_selected.HasApiKey ? "" : "cal-txt-bad")">
+                                        کلید API: @(_selected.HasApiKey ? "دارد" : "ندارد")
+                                    </span>
+                                </div>
+                            </div>
+                            @if (IsExpired(_selected))
+                            {
+                                <span class="cal-badge cal-badge--lg cal-badge--warn">کالیبراسیون منقضی</span>
+                            }
+                            else
+                            {
+                                <span class="cal-badge cal-badge--lg @(_selected.IsCalibrated ? "cal-badge--ok" : "cal-badge--todo")">
+                                    @(_selected.IsCalibrated ? "کالیبراسیون تأییدشده" : "بدون تأیید کالیبراسیون")
+                                </span>
+                            }
+                        </div>
+
+                        @if (_selected.IsCalibrated)
+                        {
+                            <div class="cal-note @(IsExpired(_selected) ? "cal-note--warn" : "cal-note--ok")">
+                                <div>تأییدشده در: <b>@IranLocalText(_selected.CalibratedAt)</b></div>
+                                <div>
+                                    اعتبار تا: <b>@IranLocalText(_selected.CalibrationValidUntil)</b>
+                                    @if (DaysRemaining(_selected) is int days)
+                                    {
+                                        @if (days < 0)
+                                        {
+                                            <span class="cal-txt-bad"> · منقضی شده (@Fa(Math.Abs(days).ToString()) روز گذشته)</span>
+                                        }
+                                        else
+                                        {
+                                            <span> · @Fa(days.ToString()) روز باقی‌مانده</span>
+                                        }
+                                    }
+                                </div>
+                                @if (IsExpired(_selected))
+                                {
+                                    <div class="cal-hint-bad">
+                                        اعتبار کالیبراسیون تمام شده است؛ این دستگاه تا کالیبراسیون مجدد قابل صورتحساب نیست.
+                                    </div>
+                                }
+                                @if (!string.IsNullOrWhiteSpace(_selected.CalibrationNote))
+                                {
+                                    <div class="cal-note-body">@_selected.CalibrationNote</div>
+                                }
+                            </div>
+                        }
+                        else
+                        {
+                            <div class="cal-note cal-note--warn">
+                                این دستگاه تا تأیید کالیبراسیون، دادهٔ قابل صورتحساب تولید نمی‌کند.
+                                اعداد بدون تأیید، تخمین هستند نه صورت‌حساب.
+                            </div>
+                        }
+                    </div>
+
+                    @* ── Step 1: interval ── *@
+                    <div class="cal-card">
+                        <h4 class="cal-h4"><span class="cal-step">۱</span> بازهٔ مقایسه</h4>
+                        <p class="cal-help">
+                            بازه‌ای را انتخاب کنید که کنتور مرجع برای <b>همان بازه</b> قرائت شده است.
+                            زمان‌ها به وقت ایران (UTC+۳:۳۰) وارد می‌شوند و معادل UTC آن‌ها نمایش داده می‌شود.
+                        </p>
+
+                        <div class="cal-presets">
+                            <button type="button" class="cal-chip" @onclick="() => ApplyPreset(24)">۲۴ ساعت گذشته</button>
+                            <button type="button" class="cal-chip" @onclick="() => ApplyPreset(24 * 7)">۷ روز گذشته</button>
+                            <button type="button" class="cal-chip" @onclick="() => ApplyPreset(24 * 30)">۳۰ روز گذشته</button>
+                        </div>
+
+                        <div class="cal-row">
+                            <label class="cal-field">
+                                <span>از (به وقت ایران)</span>
+                                <input type="datetime-local" step="60" @bind="_fromLocal" @bind:format="yyyy-MM-ddTHH:mm" />
+                            </label>
+                            <label class="cal-field">
+                                <span>تا (به وقت ایران)</span>
+                                <input type="datetime-local" step="60" @bind="_toLocal" @bind:format="yyyy-MM-ddTHH:mm" />
+                            </label>
+                            <div class="cal-field cal-field--btn">
+                                <span>&nbsp;</span>
+                                <button type="button" class="cal-btn cal-btn--primary" @onclick="RunPreview" disabled="@_previewing">
+                                    @(_previewing ? "در حال محاسبه…" : "محاسبه از سرور")
+                                </button>
+                            </div>
+                        </div>
+
+                        <div class="cal-utc-hint ltr">
+                            @UtcIso(_fromLocal) → @UtcIso(_toLocal)
+                        </div>
+
+                        @if (_preview is not null)
+                        {
+                            <div class="cal-result @(_preview.SampleCount == 0 ? "cal-result--empty" : (_preview.Eligible ? "cal-result--ok" : "cal-result--warn"))">
+                                @if (_preview.SampleCount == 0)
+                                {
+                                    <div class="cal-result-title">⛔ در این بازه هیچ دادهٔ معتبری ثبت نشده است</div>
+                                    <p class="cal-result-desc">
+                                        بدون داده، مقایسه معنا ندارد و کالیبراسیون تأیید نمی‌شود. بازه را اصلاح کنید
+                                        یا مطمئن شوید دستگاه در این مدت داده ارسال کرده است.
+                                    </p>
+                                }
+                                else
+                                {
+                                    <div class="cal-result-title">
+                                        مصرف محاسبه‌شدهٔ سرور: <b class="ltr">@Fa(_preview.StoredKWh.ToString("N3", CultureInfo.InvariantCulture))</b> kWh
+                                    </div>
+                                    <div class="cal-result-grid">
+                                        <div class="cal-result-cell">
+                                            <div class="cal-result-v ltr">@Fa(_preview.StoredKWh.ToString("N4", CultureInfo.InvariantCulture))</div>
+                                            <div class="cal-result-l">مجموع kWh</div>
+                                        </div>
+                                        <div class="cal-result-cell">
+                                            <div class="cal-result-v ltr">@Fa(_preview.PhaseKWhA.ToString("N3", CultureInfo.InvariantCulture))</div>
+                                            <div class="cal-result-l">فاز A</div>
+                                        </div>
+                                        <div class="cal-result-cell">
+                                            <div class="cal-result-v ltr">@Fa(_preview.PhaseKWhB.ToString("N3", CultureInfo.InvariantCulture))</div>
+                                            <div class="cal-result-l">فاز B</div>
+                                        </div>
+                                        <div class="cal-result-cell">
+                                            <div class="cal-result-v ltr">@Fa(_preview.PhaseKWhC.ToString("N3", CultureInfo.InvariantCulture))</div>
+                                            <div class="cal-result-l">فاز C</div>
+                                        </div>
+                                        <div class="cal-result-cell">
+                                            <div class="cal-result-v ltr">@Fa(_preview.SampleCount.ToString("N0", CultureInfo.InvariantCulture))</div>
+                                            <div class="cal-result-l">نمونهٔ ثبت‌شده</div>
+                                        </div>
+                                        <div class="cal-result-cell">
+                                            <div class="cal-result-v ltr">@Fa(_preview.CoveredHours.ToString("N1", CultureInfo.InvariantCulture))</div>
+                                            <div class="cal-result-l">ساعت پوشش‌داده‌شده</div>
+                                        </div>
+                                        <div class="cal-result-cell">
+                                            <div class="cal-result-v ltr">@Fa(_preview.CoveragePercent.ToString("N0", CultureInfo.InvariantCulture))٪</div>
+                                            <div class="cal-result-l">پوشش داده</div>
+                                        </div>
+                                    </div>
+                                    <div class="cal-result-meta">
+                                        <span>بازه: <span class="ltr">@IranLocalText(_preview.FromIran)</span> تا <span class="ltr">@IranLocalText(_preview.ToIran)</span> (ایران)</span>
+                                        <span>اولین نمونه: <span class="ltr">@IranLocalText(_preview.FirstSampleUtc)</span></span>
+                                        <span>آخرین نمونه: <span class="ltr">@IranLocalText(_preview.LastSampleUtc)</span></span>
+                                    </div>
+                                    @if (_preview.Eligible)
+                                    {
+                                        <div class="cal-result-ok">
+                                            ✓ شواهد کافی است: @Fa(_preview.SampleCount.ToString("N0", CultureInfo.InvariantCulture)) نمونه،
+                                            پوشش @Fa(_preview.CoveragePercent.ToString("N0", CultureInfo.InvariantCulture))٪ از بازه.
+                                            این بازه برای مقایسه و تأیید کالیبراسیون معتبر است.
+                                        </div>
+                                    }
+                                    else
+                                    {
+                                        <div class="cal-result-warn">
+                                            ⚠ شواهد این بازه برای تأیید کالیبراسیون کافی نیست:
+                                            <ul class="cal-issues">
+                                                @foreach (var issue in _preview.EvidenceIssues)
+                                                {
+                                                    <li>@issue</li>
+                                                }
+                                            </ul>
+                                            بازه‌ای انتخاب کنید که دادهٔ بیشتری داشته باشد (پیشنهاد: ۷ یا ۳۰ روز گذشته).
+                                        </div>
+                                    }
+                                }
+                            </div>
+                        }
+                    </div>
+
+                    @* ── Step 2: reference comparison ── *@
+                    <div class="cal-card">
+                        <h4 class="cal-h4"><span class="cal-step">۲</span> مقایسه با کنتور مرجع</h4>
+                        <p class="cal-help">
+                            رقم «مصرف دستگاه» همان عددی است که سرور محاسبه کرده؛ اگر آن را دستی تغییر دهید و
+                            با دادهٔ ثبت‌شده مطابقت نداشته باشد، سرور درخواست را رد می‌کند.
+                        </p>
+
+                        <div class="cal-row cal-row--2">
+                            <label class="cal-field">
+                                <span>نام / شمارهٔ کنتور مرجع</span>
+                                <input type="text" maxlength="100" placeholder="مثلاً کنتور مرجع ادارة برق - سری ۱۲۳۴"
+                                       @bind="_refMeter" />
+                            </label>
+                            <label class="cal-field">
+                                <span>انحراف مجاز (درصد)</span>
+                                <input type="number" min="0.1" max="10" step="0.1" @bind="_tolerance" />
+                            </label>
+                        </div>
+
+                        <div class="cal-row cal-row--2">
+                            <label class="cal-field">
+                                <span>مصرف کنتور مرجع در همین بازه (kWh)</span>
+                                <input type="number" min="0" step="0.001" @bind="_refKWh" />
+                            </label>
+                            <label class="cal-field">
+                                <span>مصرف دستگاه در همین بازه (kWh) — از سرور</span>
+                                <input type="number" min="0" step="0.0001" @bind="_deviceKWh" />
+                            </label>
+                        </div>
+
+                        <div class="cal-row cal-row--2">
+                            <label class="cal-field">
+                                <span>اعتبار این کالیبراسیون</span>
+                                <select @bind="_validityMonths">
+                                    @for (var m = 1; m <= 36; m++)
+                                    {
+                                        <option value="@m">@m ماه</option>
+                                    }
+                                </select>
+                            </label>
+                            <div class="cal-field">
+                                <span>اعتبار تا (تخمینی)</span>
+                                <div class="cal-hint">
+                                    @IranLocalText((_serverNowUtc ?? DateTime.UtcNow).AddMonths(_validityMonths))
+                                </div>
+                            </div>
+                        </div>
+
+                        <label class="cal-field cal-field--full">
+                            <span>توضیح (اختیاری)</span>
+                            <input type="text" maxlength="300" placeholder="مثلاً: قرائت مشترک با اکیپ اندازه‌گیری"
+                                   @bind="_note" />
+                        </label>
+
+                        @if (_preview is not null && !_preview.Eligible)
+                        {
+                            <div class="cal-override">
+                                <div class="cal-override-title">⚠ شواهد این بازه کافی نیست</div>
+                                <p class="cal-help">
+                                    تأیید کالیبراسیون با شواهد ناکافی به‌صورت پیش‌فرض مسدود است. اگر در عمل
+                                    ناچار به تأیید هستید (مثلاً تعویض کنتور در میانهٔ بازه یا ترمیم بعدی
+                                    تله‌متری)، فقط مدیر ارشد می‌تواند با ذکر دلیل این محدودیت را نادیده بگیرد.
+                                    این تصمیم در سابقهٔ audit ثبت می‌شود.
+                                </p>
+                                @if (IsSuperAdmin)
+                                {
+                                    <label class="cal-check">
+                                        <input type="checkbox" @bind="_allowIncomplete" />
+                                        <span>مسئولیت شواهد ناکافی را می‌پذیرم و تأیید استثنایی می‌دهم</span>
+                                    </label>
+                                    @if (_allowIncomplete)
+                                    {
+                                        <label class="cal-field cal-field--full">
+                                            <span>دلیل تأیید استثنایی (الزامی، حداقل ۱۰ نویسه)</span>
+                                            <input type="text" maxlength="300" @bind="_overrideReason" />
+                                        </label>
+                                        @if (_overrideReason.Trim().Length is > 0 and < 10)
+                                        {
+                                            <div class="cal-hint-bad">دلیل باید حداقل ۱۰ نویسه باشد.</div>
+                                        }
+                                    }
+                                }
+                                else
+                                {
+                                    <div class="cal-hint-bad">
+                                        فقط کاربر «مدیر ارشد» می‌تواند با شواهد ناکافی تأیید کند. بازهٔ
+                                        طولانی‌تر یا داده‌دارتری انتخاب کنید.
+                                    </div>
+                                }
+                            </div>
+                        }
+
+                        <div class="cal-actions">
+                            <button type="button" class="cal-btn cal-btn--primary" @onclick="ValidateCalibration"
+                                    disabled="@(!CanValidate)">
+                                @(_saving ? "در حال ثبت…" : "✓ تأیید کالیبراسیون")
+                            </button>
+                            <button type="button" class="cal-btn cal-btn--danger" @onclick="() => _showRevoke = !_showRevoke"
+                                    disabled="@(!_selected.IsCalibrated)">
+                                ابطال کالیبراسیون
+                            </button>
+                        </div>
+
+                        @if (_showRevoke)
+                        {
+                            <div class="cal-revoke">
+                                <div class="cal-revoke-title">ابطال کالیبراسیون این دستگاه</div>
+                                <p class="cal-help">
+                                    با ابطال، صورتحساب این دستگاه تا تأیید مجدد متوقف می‌شود. دلیل ابطال در سابقهٔ
+                                    audit ثبت می‌شود.
+                                </p>
+                                <div class="cal-row">
+                                    <label class="cal-field cal-field--grow">
+                                        <span>دلیل ابطال</span>
+                                        <input type="text" maxlength="300" @bind="_revokeReason" />
+                                    </label>
+                                    <div class="cal-field cal-field--btn">
+                                        <span>&nbsp;</span>
+                                        <button type="button" class="cal-btn cal-btn--danger" @onclick="RevokeCalibration" disabled="@_saving">
+                                            ثبت ابطال
+                                        </button>
+                                    </div>
+                                </div>
+                            </div>
+                        }
+                    </div>
+
+                    @* ── Step 3: audit trail ── *@
+                    <div class="cal-card">
+                        <h4 class="cal-h4"><span class="cal-step">۳</span> سابقهٔ تصمیم‌ها (Audit)</h4>
+                        @if (_auditsLoading)
+                        {
+                            <div class="cal-empty">در حال بارگذاری سابقه…</div>
+                        }
+                        else if (_audits.Count == 0)
+                        {
+                            <div class="cal-empty">برای این دستگاه هنوز تصمیمی ثبت نشده است.</div>
+                        }
+                        else
+                        {
+                            <div class="cal-audit-list">
+                                @foreach (var a in _audits)
+                                {
+                                    <div class="cal-audit">
+                                        <span class="cal-audit-badge @AuditClass(a.Action)">@AuditLabel(a.Action)</span>
+                                        <div class="cal-audit-body">
+                                            <div class="cal-audit-time">
+                                                @IranLocalText(a.PerformedAt)
+                                                <span class="cal-audit-by">· @(string.IsNullOrEmpty(a.PerformedBy) ? "نامشخص" : a.PerformedBy)</span>
+                                            </div>
+                                            @if (!string.IsNullOrWhiteSpace(a.Note))
+                                            {
+                                                <div class="cal-audit-note">@a.Note</div>
+                                            }
+                                        </div>
+                                    </div>
+                                }
+                            </div>
+                        }
+                    </div>
+                }
+            </section>
+        </div>
+    </div>
+}
+
+@code {
+    // Iran has had no DST since 2022, so a fixed offset is exact for all current data.
+    // The server sends every interval boundary in both UTC and Iran-local time, and the
+    // operator types Iran-local time — matching what an Iranian meter reader writes down.
+    private const int IranOffsetMinutes = 210;
+    private const int MaxWindowHours = 62 * 24;
+
+    private List<DeviceCal> _devices = new();
+    private List<CenterRef> _centers = new();
+    private CalSummary? _summary;
+    private DeviceCal? _selected;
+    private Guid _selectedId;
+    private List<AuditRow> _audits = new();
+
+    private bool _loading = true, _previewing, _saving, _auditsLoading, _showRevoke;
+    private string _search = "";
+    private string _filter = "all";
+
+    private DateTime _fromLocal;
+    private DateTime _toLocal;
+    private DateTime? _serverNowUtc;
+    private Preview? _preview;
+
+    private string _refMeter = "";
+    private decimal? _refKWh;
+    private decimal? _deviceKWh;
+    private decimal _tolerance = 3m;
+    private int _validityMonths = 12;
+    private string _note = "";
+    private string _revokeReason = "";
+
+    // Overriding the evidence gate is a deliberate, privileged decision. It is never the
+    // default: the checkbox starts off and a written reason is mandatory.
+    private bool _allowIncomplete;
+    private string _overrideReason = "";
+
+    private bool IsSuperAdmin => Auth.IsInRole("SuperAdmin");
+
+    private bool EvidenceSufficient => _preview?.Eligible == true;
+
+    private bool OverrideReady =>
+        IsSuperAdmin
+        && _allowIncomplete
+        && _overrideReason.Trim().Length >= 10;
+
+    private bool CanValidate =>
+        _selected is not null
+        && _preview is not null
+        && _preview.SampleCount > 0
+        && _preview.StoredKWh > 0
+        && !string.IsNullOrWhiteSpace(_refMeter)
+        && _refKWh is > 0
+        && _deviceKWh is > 0
+        && _tolerance is > 0 and <= 10
+        && _validityMonths is >= 1 and <= 36
+        && (EvidenceSufficient || OverrideReady)
+        && !_saving;
+
+    private string ServerClockText => _serverNowUtc is null
+        ? "—"
+        : Fa(_serverNowUtc.Value.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture));
+
+    private IEnumerable<DeviceCal> FilteredDevices
+    {
+        get
+        {
+            IEnumerable<DeviceCal> q = _devices;
+            if (_filter == "todo") q = q.Where(d => !d.IsCalibrated || IsExpired(d));
+            else if (_filter == "ok") q = q.Where(d => d.IsCalibrated && !IsExpired(d));
+
+            var term = _search.Trim();
+            if (term.Length > 0)
+            {
+                q = q.Where(d =>
+                    d.DeviceId.Contains(term, StringComparison.OrdinalIgnoreCase)
+                    || d.DisplayName.Contains(term, StringComparison.OrdinalIgnoreCase)
+                    || (d.CenterName?.Contains(term, StringComparison.OrdinalIgnoreCase) ?? false));
+            }
+            return q;
+        }
+    }
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (Auth.IsInRole("Admin")) await LoadAll();
+    }
+
+    private async Task LoadAll()
+    {
+        _loading = true;
+        StateHasChanged();
+
+        try
+        {
+            var devicesTask = Http.GetFromJsonAsync<List<DeviceCal>>("api/devices");
+            var centersTask = Http.GetFromJsonAsync<List<CenterRef>>("api/v2/centers");
+            var summaryTask = Http.GetFromJsonAsync<CalSummary>("api/devices/calibration/summary");
+            var timeTask = Http.GetFromJsonAsync<ServerTime>("api/time");
+
+            await Task.WhenAll(devicesTask, centersTask, summaryTask);
+
+            _centers = centersTask.Result ?? new();
+            _summary = summaryTask.Result;
+
+            _devices = (devicesTask.Result ?? new())
+                .OrderBy(d => d.DeviceId, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            foreach (var d in _devices)
+                d.CenterName = _centers.FirstOrDefault(c => c.Id == d.CenterId)?.Name ?? "";
+
+            // Server clock keeps the presets honest even if this workstation's clock is wrong.
+            try
+            {
+                var t = await timeTask;
+                if (t is not null && DateTime.TryParse(t.Utc, CultureInfo.InvariantCulture,
+                        DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var utc))
+                    _serverNowUtc = DateTime.SpecifyKind(utc, DateTimeKind.Utc);
+            }
+            catch { _serverNowUtc = null; }
+
+            // The server owns the policy bounds; the UI must not invent its own default.
+            if (_summary is not null && _summary.DefaultValidityMonths is >= 1 and <= 36)
+                _validityMonths = _summary.DefaultValidityMonths;
+
+            if (_selectedId != Guid.Empty)
+            {
+                var again = _devices.FirstOrDefault(x => x.Id == _selectedId);
+                if (again is not null)
+                {
+                    _selected = again;
+                    await LoadAudits();
+                }
+                else
+                {
+                    _selected = null;
+                    _selectedId = Guid.Empty;
+                }
+            }
+        }
+        catch
+        {
+            Toast.ShowError("بارگذاری اطلاعات کالیبراسیون ناموفق بود");
+        }
+        finally
+        {
+            _loading = false;
+            StateHasChanged();
+        }
+    }
+
+    private async Task SelectDevice(DeviceCal d)
+    {
+        _selectedId = d.Id;
+        _selected = d;
+        _preview = null;
+        _deviceKWh = null;
+        _refKWh = null;
+        _refMeter = "";
+        _note = "";
+        _revokeReason = "";
+        _allowIncomplete = false;
+        _overrideReason = "";
+        _showRevoke = false;
+        _audits = new();
+
+        ApplyPreset(24);
+
+        await LoadAudits();
+        await RunPreview();
+    }
+
+    private async Task LoadAudits()
+    {
+        if (_selected is null) return;
+        _auditsLoading = true;
+        try
+        {
+            _audits = await Http.GetFromJsonAsync<List<AuditRow>>(
+                $"api/devices/{_selected.Id}/calibration/audits?take=50") ?? new();
+        }
+        catch
+        {
+            _audits = new();
+            Toast.ShowError("خواندن سابقهٔ کالیبراسیون ناموفق بود");
+        }
+        finally { _auditsLoading = false; }
+    }
+
+    private void ApplyPreset(double hours)
+    {
+        var anchor = _serverNowUtc ?? DateTime.UtcNow;
+        // A small margin keeps the interval strictly in the past; an interval end in the
+        // future is refused by the server.
+        var toUtc = anchor.AddMinutes(-5);
+        var fromUtc = toUtc.AddHours(-hours);
+        SetInterval(fromUtc, toUtc);
+    }
+
+    private void SetInterval(DateTime fromUtc, DateTime toUtc)
+    {
+        _fromLocal = TruncateToMinute(UtcToIran(fromUtc));
+        _toLocal = TruncateToMinute(UtcToIran(toUtc));
+        _preview = null;
+        _deviceKWh = null;
+        _allowIncomplete = false;
+        _overrideReason = "";
+    }
+
+    private async Task RunPreview()
+    {
+        if (_selected is null) return;
+
+        var fromUtc = IranToUtc(_fromLocal);
+        var toUtc = IranToUtc(_toLocal);
+
+        if (toUtc <= fromUtc)
+        {
+            _preview = null;
+            Toast.ShowError("پایان بازه باید بعد از شروع آن باشد");
+            return;
+        }
+        if ((toUtc - fromUtc).TotalHours > MaxWindowHours)
+        {
+            _preview = null;
+            Toast.ShowError("بازهٔ مقایسه نمی‌تواند بیش از ۶۲ روز باشد");
+            return;
+        }
+
+        _previewing = true;
+        _preview = null;
+        StateHasChanged();
+
+        try
+        {
+            var url = $"api/devices/{_selected.Id}/calibration/preview"
+                      + $"?from={Uri.EscapeDataString(fromUtc.ToString("o", CultureInfo.InvariantCulture))}"
+                      + $"&to={Uri.EscapeDataString(toUtc.ToString("o", CultureInfo.InvariantCulture))}";
+
+            var resp = await Http.GetAsync(url);
+            if (!resp.IsSuccessStatusCode)
+            {
+                Toast.ShowError(await ReadError(resp));
+                return;
+            }
+
+            var preview = await resp.Content.ReadFromJsonAsync<Preview>();
+            if (preview is null)
+            {
+                Toast.ShowError("پاسخ سرور قابل خواندن نبود");
+                return;
+            }
+
+            _preview = preview;
+
+            // Only a real, server-computed figure may be pre-filled. A zero or missing
+            // figure must be entered/verified by the operator, never silently accepted.
+            _deviceKWh = preview.SampleCount > 0 && preview.StoredKWh > 0
+                ? preview.StoredKWh
+                : null;
+
+            // Every new interval is a new decision: any previous override approval dies here.
+            _allowIncomplete = false;
+            _overrideReason = "";
+
+            if (preview.SampleCount == 0)
+                Toast.ShowWarning("در این بازه دادهٔ معتبری ثبت نشده است");
+            else if (!preview.Eligible)
+                Toast.ShowWarning("شواهد این بازه برای تأیید کالیبراسیون کافی نیست");
+        }
+        catch
+        {
+            Toast.ShowError("محاسبهٔ بازه ناموفق بود");
+        }
+        finally
+        {
+            _previewing = false;
+            StateHasChanged();
+        }
+    }
+
+    private async Task ValidateCalibration()
+    {
+        if (_selected is null || _preview is null) return;
+
+        if (!CanValidate)
+        {
+            Toast.ShowError("نام کنتور مرجع و قرائت معتبر لازم است، و بازه باید داده داشته باشد");
+            return;
+        }
+
+        _saving = true;
+        StateHasChanged();
+
+        try
+        {
+            // The intervals are sent exactly as the server computed them, so the comparison
+            // the operator sees is the comparison being validated.
+            var body = new
+            {
+                referenceMeter = _refMeter.Trim(),
+                fromUtc = DateTime.SpecifyKind(_preview.FromUtc, DateTimeKind.Utc),
+                toUtc = DateTime.SpecifyKind(_preview.ToUtc, DateTimeKind.Utc),
+                referenceEnergyKWh = _refKWh!.Value,
+                deviceEnergyKWh = _deviceKWh!.Value,
+                tolerancePercent = _tolerance,
+                // Sent only when the operator explicitly (and, server-side, privilegely)
+                // overrides the evidence gate. The server re-checks both role and reason.
+                allowIncompleteInterval = !EvidenceSufficient && _allowIncomplete,
+                overrideReason = !EvidenceSufficient && _allowIncomplete ? _overrideReason.Trim() : null,
+                validityMonths = _validityMonths,
+                note = string.IsNullOrWhiteSpace(_note) ? null : _note.Trim()
+            };
+
+            var resp = await Http.PostAsJsonAsync($"api/devices/{_selected.Id}/calibration/validate", body);
+            if (resp.IsSuccessStatusCode)
+            {
+                var ok = await resp.Content.ReadFromJsonAsync<ValidateOk>();
+
+                if (ok?.OverrodeEvidenceGate == true)
+                    Toast.ShowWarning("کالیبراسیون با شواهد ناکافی (تأیید استثنایی) ثبت شد؛ در سابقهٔ audit ثبت است");
+                else
+                    Toast.ShowSuccess(ok is null
+                        ? "کالیبراسیون تأیید شد"
+                        : $"کالیبراسیون تأیید شد (انحراف {Fa(ok.DeviationPercent.ToString("N2", CultureInfo.InvariantCulture))}٪)");
+
+                // The server has already committed the decision; reflect it locally before
+                // the refresh so a failed reload cannot leave a stale "uncalibrated" state.
+                ApplyCalibrationState(true, ok?.CalibratedAt, ok?.CalibrationValidUntil, ok?.Note);
+                _showRevoke = false;
+                _allowIncomplete = false;
+                _overrideReason = "";
+                await LoadAll();
+            }
+            else
+            {
+                Toast.ShowError(await ReadError(resp));
+                // A rejected attempt is itself audited; show it immediately.
+                await LoadAudits();
+                StateHasChanged();
+            }
+        }
+        catch
+        {
+            Toast.ShowError("ثبت کالیبراسیون ناموفق بود");
+        }
+        finally
+        {
+            _saving = false;
+            StateHasChanged();
+        }
+    }
+
+    private async Task RevokeCalibration()
+    {
+        if (_selected is null) return;
+
+        _saving = true;
+        StateHasChanged();
+        try
+        {
+            var resp = await Http.PostAsJsonAsync($"api/devices/{_selected.Id}/calibration/revoke", new
+            {
+                reason = string.IsNullOrWhiteSpace(_revokeReason) ? null : _revokeReason.Trim()
+            });
+
+            if (resp.IsSuccessStatusCode)
+            {
+                Toast.ShowWarning("کالیبراسیون ابطال شد؛ صورتحساب این دستگاه مسدود است");
+                // Reflect the committed revocation before refreshing (see ValidateCalibration).
+                ApplyCalibrationState(false, null, null, null);
+                _showRevoke = false;
+                _revokeReason = "";
+                await LoadAll();
+            }
+            else
+            {
+                Toast.ShowError(await ReadError(resp));
+            }
+        }
+        catch
+        {
+            Toast.ShowError("ابطال کالیبراسیون ناموفق بود");
+        }
+        finally
+        {
+            _saving = false;
+            StateHasChanged();
+        }
+    }
+
+    /// <summary>
+    /// Mirrors a calibration decision the server has already committed. Called before the
+    /// refresh so that a transient network failure (the remote SQL/host is not always
+    /// reachable) cannot leave the operator looking at a wrong badge or the summary tiles
+    /// reporting the opposite of what was just decided.
+    /// </summary>
+    private void ApplyCalibrationState(bool isCalibrated, DateTime? calibratedAt, DateTime? validUntil, string? note)
+    {
+        var at = isCalibrated ? (calibratedAt ?? DateTime.UtcNow) : (DateTime?)null;
+        var until = isCalibrated ? validUntil : null;
+        var noteText = isCalibrated ? note : null;
+
+        if (_selected is not null)
+        {
+            _selected.IsCalibrated = isCalibrated;
+            _selected.CalibratedAt = at;
+            _selected.CalibrationValidUntil = until;
+            _selected.CalibrationNote = noteText;
+        }
+
+        var row = _devices.FirstOrDefault(d => d.Id == _selectedId);
+        if (row is not null && !ReferenceEquals(row, _selected))
+        {
+            row.IsCalibrated = isCalibrated;
+            row.CalibratedAt = at;
+            row.CalibrationValidUntil = until;
+            row.CalibrationNote = noteText;
+        }
+
+        if (_summary is not null)
+        {
+            // Derived, not guessed: the same policy the server applies.
+            var now = _serverNowUtc ?? DateTime.UtcNow;
+            bool Valid(DeviceCal d) => d.IsCalibrated && d.CalibrationValidUntil is DateTime u && u > now;
+
+            _summary.Calibrated = _devices.Count(d => d.IsCalibrated);
+            _summary.Uncalibrated = _devices.Count(d => !d.IsCalibrated);
+            _summary.Billable = _devices.Count(Valid);
+            _summary.Expired = _devices.Count(d => d.IsCalibrated && !Valid(d));
+        }
+
+        StateHasChanged();
+    }
+
+    /// <summary>
+    /// Calibration is a certificate with an expiry. A device that was validated but whose
+    /// certificate lapsed is not billable, even though <c>IsCalibrated</c> stays true.
+    /// </summary>
+    private bool IsExpired(DeviceCal d)
+        => d.IsCalibrated
+           && (d.CalibrationValidUntil is not DateTime until || until <= (_serverNowUtc ?? DateTime.UtcNow));
+
+    private int? DaysRemaining(DeviceCal d)
+        => d.IsCalibrated && d.CalibrationValidUntil is DateTime until
+            ? (int)Math.Floor((until - (_serverNowUtc ?? DateTime.UtcNow)).TotalDays)
+            : null;
+
+    private static async Task<string> ReadError(HttpResponseMessage resp)    {
+        try
+        {
+            var err = await resp.Content.ReadFromJsonAsync<ErrorDto>();
+            if (!string.IsNullOrWhiteSpace(err?.Error)) return err!.Error!;
+        }
+        catch { }
+        return $"خطا در انجام عملیات (کد {(int)resp.StatusCode})";
+    }
+
+    private static DateTime IranToUtc(DateTime iranLocal) =>
+        DateTime.SpecifyKind(TruncateToMinute(iranLocal).AddMinutes(-IranOffsetMinutes), DateTimeKind.Utc);
+
+    private static DateTime UtcToIran(DateTime utc) =>
+        DateTime.SpecifyKind(utc, DateTimeKind.Utc).AddMinutes(IranOffsetMinutes);
+
+    private static DateTime TruncateToMinute(DateTime dt) =>
+        new(dt.Year, dt.Month, dt.Day, dt.Hour, dt.Minute, 0, DateTimeKind.Unspecified);
+
+    private string UtcIso(DateTime iranLocal) =>
+        IranToUtc(iranLocal).ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) + " UTC";
+
+    /// <summary>Audit/telemetry timestamps arrive as UTC; operators read Iran local time.</summary>
+    private string IranLocalText(DateTime? utc) => utc is null
+        ? "—"
+        : Fa(UtcToIran(utc.Value).ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture));
+
+    private static string AuditLabel(string action) => action.ToUpperInvariant() switch
+    {
+        "VALIDATE" => "تأیید",
+        "REJECT" => "رد",
+        "REVOKE" => "ابطال",
+        _ => action
+    };
+
+    private static string AuditClass(string action) => action.ToUpperInvariant() switch
+    {
+        "VALIDATE" => "cal-audit-badge--ok",
+        "REJECT" => "cal-audit-badge--bad",
+        "REVOKE" => "cal-audit-badge--warn",
+        _ => ""
+    };
+
+    private static string Fa(string s)
+    {
+        if (string.IsNullOrEmpty(s)) return s;
+        var sb = new System.Text.StringBuilder(s.Length);
+        foreach (var ch in s)
+            sb.Append(ch is >= '0' and <= '9' ? (char)('\u06F0' + (ch - '0')) : ch);
+        return sb.ToString();
+    }
+
+    // ── DTOs ──
+    private class DeviceCal
+    {
+        public Guid Id { get; set; }
+        public string DeviceId { get; set; } = "";
+        public string DisplayName { get; set; } = "";
+        public Guid CenterId { get; set; }
+        public string CenterName { get; set; } = "";
+        public bool IsActive { get; set; }
+        public int PhaseCount { get; set; }
+        public bool IsCalibrated { get; set; }
+        public DateTime? CalibratedAt { get; set; }
+        public DateTime? CalibrationValidUntil { get; set; }
+        public string? CalibrationNote { get; set; }
+        public bool HasApiKey { get; set; }
+        public DateTime? LastSeenAt { get; set; }
+    }
+
+    private class CenterRef
+    {
+        public Guid Id { get; set; }
+        public string Name { get; set; } = "";
+    }
+
+    private class CalSummary
+    {
+        public int TotalDevices { get; set; }
+        public int ActiveDevices { get; set; }
+        public int Calibrated { get; set; }
+        public int Uncalibrated { get; set; }
+        public int Billable { get; set; }
+        public int Expired { get; set; }
+        public int ExpiringSoon { get; set; }
+        public int DefaultValidityMonths { get; set; }
+        public int WithoutApiKey { get; set; }
+    }
+
+    private class Preview
+    {
+        public string DeviceId { get; set; } = "";
+        public DateTime FromUtc { get; set; }
+        public DateTime ToUtc { get; set; }
+        public DateTime FromIran { get; set; }
+        public DateTime ToIran { get; set; }
+        public decimal IntervalHours { get; set; }
+        public decimal CoveredHours { get; set; }
+        public decimal CoveragePercent { get; set; }
+        public int SampleCount { get; set; }
+        public DateTime? FirstSampleUtc { get; set; }
+        public DateTime? LastSampleUtc { get; set; }
+        public decimal StoredKWh { get; set; }
+        public decimal PhaseKWhA { get; set; }
+        public decimal PhaseKWhB { get; set; }
+        public decimal PhaseKWhC { get; set; }
+        public decimal MinIntervalHours { get; set; }
+        public decimal MinCoveragePercent { get; set; }
+        public int MinSamples { get; set; }
+        public bool Eligible { get; set; }
+        public List<string> EvidenceIssues { get; set; } = new();
+    }
+
+    private class AuditRow
+    {
+        public Guid Id { get; set; }
+        public string DeviceId { get; set; } = "";
+        public string? DeviceName { get; set; }
+        public string Action { get; set; } = "";
+        public string? Note { get; set; }
+        public string? PerformedBy { get; set; }
+        public DateTime PerformedAt { get; set; }
+    }
+
+    private class ValidateOk
+    {
+        public bool Ok { get; set; }
+        public bool IsCalibrated { get; set; }
+        public DateTime? CalibratedAt { get; set; }
+        public DateTime? CalibrationValidUntil { get; set; }
+        public decimal DeviationPercent { get; set; }
+        public decimal TolerancePercent { get; set; }
+        public int SampleCount { get; set; }
+        public decimal CoveragePercent { get; set; }
+        public bool OverrodeEvidenceGate { get; set; }
+        public string? Note { get; set; }
+    }
+
+    private class ErrorDto
+    {
+        public string? Error { get; set; }
+    }
+
+    private class ServerTime
+    {
+        public string? Utc { get; set; }
+    }
+}
+
+<style>
+.cal-container{max-width:1240px;margin:0 auto;padding:20px 16px;font-family:var(--font)}
+.cal-denied{max-width:420px;margin:80px auto;text-align:center;background:var(--bg-card);border:1px solid var(--border);border-radius:18px;padding:36px 24px}
+.cal-denied-ico{font-size:34px;margin-bottom:10px}
+.cal-denied h3{margin:0 0 8px;color:var(--text)}
+.cal-denied p{margin:0 0 16px;color:var(--text-secondary);font-size:13px}
+.cal-back{color:var(--blue);font-size:13px;text-decoration:none;font-weight:700}
+
+.cal-top{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:16px}
+.cal-top-l{display:flex;gap:14px;align-items:flex-start}
+.cal-ico{width:46px;height:46px;border-radius:14px;background:var(--blue-bg);color:var(--blue);display:flex;align-items:center;justify-content:center;font-size:22px;flex-shrink:0}
+.cal-title{margin:0;font-size:20px;font-weight:800;color:var(--text)}
+.cal-sub{margin:4px 0 0;font-size:12.5px;line-height:1.7;color:var(--text-secondary);max-width:720px}
+.cal-top-r{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.cal-server-clock{display:flex;flex-direction:column;gap:2px;background:var(--bg-card);border:1px solid var(--border);border-radius:10px;padding:6px 12px}
+.cal-server-clock-l{font-size:10px;color:var(--text-muted)}
+.cal-server-clock-v{font-size:12px;font-weight:700;color:var(--text)}
+
+.cal-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-bottom:12px}
+.cal-stat{background:var(--bg-card);border:1px solid var(--border);border-radius:14px;padding:14px 16px}
+.cal-stat-v{font-size:24px;font-weight:800;color:var(--text);line-height:1.2}
+.cal-stat-l{font-size:11.5px;color:var(--text-secondary);margin-top:2px}
+.cal-stat--ok{border-color:rgba(16,185,129,.35)}
+.cal-stat--ok .cal-stat-v{color:var(--green)}
+.cal-stat--bad{border-color:rgba(239,68,68,.3)}
+.cal-stat--bad .cal-stat-v{color:var(--red)}
+.cal-stat--warn{border-color:rgba(245,158,11,.35)}
+.cal-stat--warn .cal-stat-v{color:var(--gold)}
+
+.cal-banner{display:flex;gap:10px;align-items:flex-start;border-radius:12px;padding:11px 14px;font-size:12.5px;line-height:1.7;margin-bottom:10px}
+.cal-banner--warn{background:rgba(245,158,11,.1);border:1px solid rgba(245,158,11,.35);color:#92400e}
+.cal-banner--info{background:rgba(59,130,246,.08);border:1px solid rgba(59,130,246,.3);color:#1e40af}
+.cal-banner a{color:inherit;font-weight:700}
+
+.cal-grid{display:grid;grid-template-columns:300px 1fr;gap:14px;align-items:start}
+.cal-side{background:var(--bg-card);border:1px solid var(--border);border-radius:14px;overflow:hidden}
+.cal-side-head{padding:10px;border-bottom:1px solid var(--border);display:flex;flex-direction:column;gap:8px}
+.cal-search{width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:9px;font-family:var(--font);font-size:12.5px;background:var(--bg-body,#fff);color:var(--text)}
+.cal-filter{display:flex;gap:6px;flex-wrap:wrap}
+.cal-chip{padding:5px 11px;border:1px solid var(--border);background:transparent;border-radius:20px;font-family:var(--font);font-size:11.5px;color:var(--text-secondary);cursor:pointer;transition:all .2s}
+.cal-chip:hover{border-color:var(--blue);color:var(--blue)}
+.cal-chip.on{background:var(--blue);border-color:var(--blue);color:#fff;font-weight:700}
+.cal-list{max-height:620px;overflow-y:auto}
+.cal-item{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;text-align:right;padding:10px 12px;background:transparent;border:0;border-bottom:1px solid var(--border);cursor:pointer;font-family:var(--font)}
+.cal-item:hover{background:var(--blue-bg)}
+.cal-item.on{background:var(--blue-bg);box-shadow:inset 3px 0 0 var(--blue)}
+.cal-item-main{min-width:0}
+.cal-item-name{font-size:12.5px;font-weight:700;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cal-item-meta{font-size:10.5px;color:var(--text-muted);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cal-badge{flex-shrink:0;font-size:10px;font-weight:700;padding:3px 8px;border-radius:20px;white-space:nowrap}
+.cal-badge--lg{font-size:11px;padding:6px 12px}
+.cal-badge--ok{background:var(--green-bg);color:var(--green)}
+.cal-badge--todo{background:var(--red-bg);color:var(--red)}
+.cal-badge--warn{background:rgba(245,158,11,.14);color:#92400e}
+
+.cal-main{display:flex;flex-direction:column;gap:12px;min-width:0}
+.cal-card{background:var(--bg-card);border:1px solid var(--border);border-radius:14px;padding:16px}
+.cal-card-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.cal-dev-name{margin:0;font-size:16px;font-weight:800;color:var(--text);display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.cal-dev-code{font-size:11px;font-weight:700;color:var(--text-muted);background:var(--bg-body,#f8fafc);border:1px solid var(--border);border-radius:6px;padding:2px 7px}
+.cal-dev-meta{display:flex;gap:14px;flex-wrap:wrap;font-size:11.5px;color:var(--text-secondary);margin-top:6px}
+.cal-txt-bad{color:var(--red);font-weight:700}
+.cal-note{margin-top:12px;border-radius:10px;padding:10px 12px;font-size:12px;line-height:1.7}
+.cal-note--ok{background:var(--green-bg);color:#065f46}
+.cal-note--warn{background:rgba(245,158,11,.1);color:#92400e;border:1px solid rgba(245,158,11,.3)}
+.cal-note-body{margin-top:6px;font-size:11px;opacity:.85;word-break:break-word}
+
+.cal-h4{margin:0 0 8px;font-size:14px;font-weight:800;color:var(--text);display:flex;align-items:center;gap:8px}
+.cal-step{width:22px;height:22px;border-radius:50%;background:var(--blue);color:#fff;font-size:11px;display:flex;align-items:center;justify-content:center;font-weight:700}
+.cal-help{margin:0 0 10px;font-size:11.5px;line-height:1.8;color:var(--text-secondary)}
+
+.cal-presets{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
+.cal-row{display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end}
+.cal-row--2 .cal-field{flex:1 1 220px}
+.cal-field{display:flex;flex-direction:column;gap:4px;flex:1 1 190px;min-width:150px}
+.cal-field--full{flex:1 1 100%;margin-top:10px}
+.cal-field--grow{flex:1 1 320px}
+.cal-field--btn{flex:0 0 auto}
+.cal-field > span{font-size:11px;color:var(--text-secondary)}
+.cal-field input{padding:8px 10px;border:1px solid var(--border);border-radius:9px;font-family:var(--font);font-size:12.5px;background:var(--bg-body,#fff);color:var(--text);width:100%}
+.cal-field select{padding:8px 10px;border:1px solid var(--border);border-radius:9px;font-family:var(--font);font-size:12.5px;background:var(--bg-body,#fff);color:var(--text);width:100%}
+.cal-hint{font-size:12px;font-weight:700;color:var(--text-secondary);padding:8px 10px}
+.cal-field input:focus{outline:none;border-color:var(--blue);box-shadow:0 0 0 3px rgba(59,130,246,.12)}
+.cal-utc-hint{font-size:10.5px;color:var(--text-muted);margin-top:6px}
+
+.cal-btn{padding:9px 16px;border-radius:10px;border:1px solid var(--border);background:var(--bg-card);color:var(--text);font-family:var(--font);font-size:12.5px;font-weight:700;cursor:pointer;transition:all .2s;white-space:nowrap}
+.cal-btn:hover:not(:disabled){border-color:var(--blue);color:var(--blue)}
+.cal-btn:disabled{opacity:.5;cursor:not-allowed}
+.cal-btn--primary{background:var(--blue);border-color:var(--blue);color:#fff}
+.cal-btn--primary:hover:not(:disabled){background:#1d4ed8;border-color:#1d4ed8;color:#fff}
+.cal-btn--danger{background:var(--red-bg);border-color:rgba(239,68,68,.35);color:var(--red)}
+.cal-btn--danger:hover:not(:disabled){background:var(--red);border-color:var(--red);color:#fff}
+.cal-btn--ghost{background:transparent}
+
+.cal-result{margin-top:12px;border:1px solid rgba(16,185,129,.35);background:rgba(16,185,129,.06);border-radius:12px;padding:12px}
+.cal-result--empty{border-color:rgba(239,68,68,.35);background:rgba(239,68,68,.06)}
+.cal-result--ok{border-color:rgba(16,185,129,.35);background:rgba(16,185,129,.06)}
+.cal-result--warn{border-color:rgba(245,158,11,.35);background:rgba(245,158,11,.06)}
+.cal-result-title{font-size:13px;font-weight:800;color:var(--text)}
+.cal-result-desc{margin:6px 0 0;font-size:11.5px;line-height:1.8;color:var(--text-secondary)}
+.cal-result-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:8px;margin-top:10px}
+.cal-result-cell{background:var(--bg-card);border:1px solid var(--border);border-radius:10px;padding:8px 10px}
+.cal-result-v{font-size:14px;font-weight:800;color:var(--text)}
+.cal-result-l{font-size:10px;color:var(--text-muted);margin-top:2px}
+.cal-result-meta{display:flex;gap:14px;flex-wrap:wrap;font-size:10.5px;color:var(--text-secondary);margin-top:10px}
+.cal-result-warn{margin-top:10px;font-size:11px;line-height:1.8;color:#92400e;background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.3);border-radius:9px;padding:8px 10px}
+.cal-result-ok{margin-top:10px;font-size:11px;line-height:1.8;color:#065f46;background:rgba(16,185,129,.12);border:1px solid rgba(16,185,129,.3);border-radius:9px;padding:8px 10px}
+.cal-issues{margin:6px 0 0;padding-inline-start:18px}
+.cal-issues li{margin:2px 0}
+
+.cal-override{margin-top:12px;border:1px dashed rgba(245,158,11,.55);background:rgba(245,158,11,.06);border-radius:12px;padding:12px}
+.cal-override-title{font-size:12.5px;font-weight:800;color:#92400e;margin-bottom:4px}
+.cal-check{display:flex;align-items:flex-start;gap:8px;margin-top:8px;font-size:12px;line-height:1.7;color:var(--text);cursor:pointer}
+.cal-check input{width:16px;height:16px;margin-top:2px;accent-color:var(--gold);cursor:pointer}
+.cal-hint-bad{font-size:11px;line-height:1.7;color:var(--red);margin-top:6px;font-weight:700}
+
+.cal-actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}
+.cal-revoke{margin-top:14px;border:1px dashed rgba(239,68,68,.45);border-radius:12px;padding:12px}
+.cal-revoke-title{font-size:12.5px;font-weight:800;color:var(--red);margin-bottom:4px}
+
+.cal-audit-list{display:flex;flex-direction:column;gap:8px;margin-top:4px}
+.cal-audit{display:flex;gap:10px;align-items:flex-start;border:1px solid var(--border);border-radius:10px;padding:9px 11px}
+.cal-audit-badge{flex-shrink:0;font-size:10px;font-weight:700;padding:3px 9px;border-radius:20px;background:var(--bg-body,#f1f5f9);color:var(--text-secondary)}
+.cal-audit-badge--ok{background:var(--green-bg);color:var(--green)}
+.cal-audit-badge--bad{background:var(--red-bg);color:var(--red)}
+.cal-audit-badge--warn{background:var(--gold-bg);color:var(--gold)}
+.cal-audit-body{min-width:0;flex:1}
+.cal-audit-time{font-size:11px;color:var(--text-secondary)}
+.cal-audit-by{color:var(--text-muted)}
+.cal-audit-note{font-size:11px;line-height:1.7;color:var(--text);margin-top:3px;word-break:break-word}
+
+.cal-empty{padding:18px 12px;text-align:center;font-size:12px;color:var(--text-muted)}
+.cal-empty--big{padding:60px 20px;background:var(--bg-card);border:1px dashed var(--border);border-radius:14px}
+.ltr{direction:ltr;unicode-bidi:isolate}
+
+@@media(max-width:900px){
+    .cal-grid{grid-template-columns:1fr}
+    .cal-list{max-height:280px}
+}
+@@media(max-width:560px){
+    .cal-container{padding:14px 10px}
+    .cal-stat-v{font-size:20px}
+    .cal-card{padding:13px}
+}
+</style>

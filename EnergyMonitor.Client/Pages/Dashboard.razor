@@ -53,6 +53,64 @@
         </div>
     </div>
 
+    @* ── Calibration Audit ── *@
+    @if (Auth.IsInRole("Admin") && _cal is not null)
+    {
+        <div class="dash-cal @(_cal.Uncalibrated > 0 || _cal.Expired > 0 ? "dash-cal--warn" : "dash-cal--ok")">
+            <div class="dash-cal-head">
+                <div class="dash-cal-titlewrap">
+                    <span class="dash-cal-ico">🔐</span>
+                    <div>
+                        <div class="dash-cal-title">وضعیت کالیبراسیون کنتورها</div>
+                        <div class="dash-cal-sub">
+                            @if (_cal.Uncalibrated > 0 || _cal.Expired > 0)
+                            {
+                                <span>
+                                    @if (_cal.Uncalibrated > 0)
+                                    {
+                                        <span>@Fa(_cal.Uncalibrated.ToString()) دستگاه تأیید نشده است. </span>
+                                    }
+                                    @if (_cal.Expired > 0)
+                                    {
+                                        <span>@Fa(_cal.Expired.ToString()) دستگاه کالیبراسیون منقضی دارد. </span>
+                                    }
+                                    صدور صورتحساب آن‌ها مسدود است.
+                                </span>
+                            }
+                            else
+                            {
+                                <span>همهٔ دستگاه‌ها کالیبراسیون معتبر دارند و داده‌شان قابل صورتحساب است.</span>
+                            }
+                        </div>
+                    </div>
+                </div>
+                <div class="dash-cal-nums">
+                    <div class="dash-cal-num dash-cal-num--ok"><b>@Fa(_cal.Billable.ToString())</b><span>قابل صورتحساب</span></div>
+                    <div class="dash-cal-num dash-cal-num--bad"><b>@Fa((_cal.Uncalibrated + _cal.Expired).ToString())</b><span>مسدود</span></div>
+                </div>
+                <a href="/calibration" class="dash-cal-action">بررسی و تأیید ←</a>
+            </div>
+
+            @if (_cal.RecentAudits.Count > 0)
+            {
+                <div class="dash-cal-audits">
+                    @foreach (var a in _cal.RecentAudits.Take(3))
+                    {
+                        <div class="dash-cal-audit">
+                            <span class="dash-cal-audit-b @AuditClass(a.Action)">@AuditLabel(a.Action)</span>
+                            <span class="dash-cal-audit-dev">@(string.IsNullOrEmpty(a.DeviceName) ? a.DeviceId : a.DeviceName)</span>
+                            <span class="dash-cal-audit-time ltr">@Fa(a.PerformedAt.AddMinutes(210).ToString("yyyy-MM-dd HH:mm"))</span>
+                        </div>
+                    }
+                </div>
+            }
+            else
+            {
+                <div class="dash-cal-empty">هنوز هیچ تصمیم کالیبراسیونی ثبت نشده است.</div>
+            }
+        </div>
+    }
+
     @* ── Hero: Energy Monitoring ── *@
     <div class="dash-hero" @onclick="GoToMonitoring" role="button" tabindex="0">
         <div class="dash-hero-bg"></div>
@@ -91,6 +149,7 @@
 
 @code {
     private int _deviceCount, _centerCount, _alarmCount, _userCount;
+    private CalSummaryDto? _cal;
 
     private record DashFeature(string Icon, string Name, string Desc, string Href, string CssClass);
 
@@ -117,6 +176,13 @@
     protected override async Task OnInitializedAsync()
     {
         if (Auth.IsLoggedIn) await LoadStats();
+        if (Auth.IsInRole("Admin")) await LoadCalibration();
+    }
+
+    private async Task LoadCalibration()
+    {
+        try { _cal = await Http.GetFromJsonAsync<CalSummaryDto>("api/devices/calibration/summary"); }
+        catch { _cal = null; }
     }
 
     private async Task LoadStats()
@@ -137,6 +203,51 @@
         }
         catch { }
         StateHasChanged();
+    }
+
+    private static string AuditLabel(string action) => action.ToUpperInvariant() switch
+    {
+        "VALIDATE" => "تأیید",
+        "REJECT" => "رد",
+        "REVOKE" => "ابطال",
+        _ => action
+    };
+
+    private static string AuditClass(string action) => action.ToUpperInvariant() switch
+    {
+        "VALIDATE" => "dash-cal-audit-b--ok",
+        "REJECT" => "dash-cal-audit-b--bad",
+        "REVOKE" => "dash-cal-audit-b--warn",
+        _ => ""
+    };
+
+    private static string Fa(string s)
+    {
+        if (string.IsNullOrEmpty(s)) return s;
+        var sb = new System.Text.StringBuilder(s.Length);
+        foreach (var ch in s)
+            sb.Append(ch is >= '0' and <= '9' ? (char)('\u06F0' + (ch - '0')) : ch);
+        return sb.ToString();
+    }
+
+    private class CalSummaryDto
+    {
+        public int TotalDevices { get; set; }
+        public int Calibrated { get; set; }
+        public int Uncalibrated { get; set; }
+        public int Billable { get; set; }
+        public int Expired { get; set; }
+        public int ExpiringSoon { get; set; }
+        public int WithoutApiKey { get; set; }
+        public List<CalAuditDto> RecentAudits { get; set; } = new();
+    }
+
+    private class CalAuditDto
+    {
+        public string DeviceId { get; set; } = "";
+        public string? DeviceName { get; set; }
+        public string Action { get; set; } = "";
+        public DateTime PerformedAt { get; set; }
     }
 }
 
@@ -201,6 +312,32 @@
 .dash-feat--red .dash-feat-icon{background:var(--red-bg);color:var(--red)}
 .dash-feat--purple .dash-feat-icon{background:#f0f0ff;color:var(--purple)}
 .dash-feat--coral .dash-feat-icon{background:#fff7ed;color:var(--coral)}
+/* Calibration audit card */
+.dash-cal{background:var(--bg-card);border:1px solid var(--border);border-radius:16px;padding:16px 18px;margin-bottom:24px;border-right:4px solid var(--green)}
+.dash-cal--warn{border-right-color:var(--gold)}
+.dash-cal--ok{border-right-color:var(--green)}
+.dash-cal-head{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.dash-cal-titlewrap{display:flex;align-items:center;gap:12px;flex:1;min-width:220px}
+.dash-cal-ico{width:42px;height:42px;border-radius:12px;background:var(--gold-bg);color:var(--gold);display:flex;align-items:center;justify-content:center;font-size:19px;flex-shrink:0}
+.dash-cal-title{font-size:14px;font-weight:800;color:var(--text)}
+.dash-cal-sub{font-size:11.5px;color:var(--text-secondary);margin-top:3px;line-height:1.6}
+.dash-cal-nums{display:flex;gap:8px}
+.dash-cal-num{display:flex;flex-direction:column;align-items:center;background:var(--bg-body,#f8fafc);border:1px solid var(--border);border-radius:10px;padding:6px 14px;min-width:74px}
+.dash-cal-num b{font-size:18px;font-weight:800;line-height:1.2}
+.dash-cal-num span{font-size:10px;color:var(--text-muted);margin-top:1px}
+.dash-cal-num--ok b{color:var(--green)}
+.dash-cal-num--bad b{color:var(--red)}
+.dash-cal-action{font-size:12px;font-weight:700;color:var(--blue);text-decoration:none;white-space:nowrap}
+.dash-cal-action:hover{text-decoration:underline}
+.dash-cal-audits{display:flex;flex-direction:column;gap:6px;margin-top:12px;border-top:1px solid var(--border);padding-top:10px}
+.dash-cal-audit{display:flex;align-items:center;gap:9px;font-size:11.5px;color:var(--text-secondary);min-width:0}
+.dash-cal-audit-b{flex-shrink:0;font-size:10px;font-weight:700;padding:2px 8px;border-radius:20px;background:var(--bg-body,#f1f5f9);color:var(--text-secondary)}
+.dash-cal-audit-b--ok{background:var(--green-bg);color:var(--green)}
+.dash-cal-audit-b--bad{background:var(--red-bg);color:var(--red)}
+.dash-cal-audit-b--warn{background:var(--gold-bg);color:var(--gold)}
+.dash-cal-audit-dev{font-weight:600;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1;min-width:0}
+.dash-cal-audit-time{flex-shrink:0;font-size:10.5px;color:var(--text-muted)}
+.dash-cal-empty{font-size:11.5px;color:var(--text-muted);margin-top:10px;border-top:1px solid var(--border);padding-top:10px}
 @@media(max-width:768px){
     .dash-welcome-content{padding:24px 20px;flex-direction:column;text-align:center}
     .dash-welcome-role{align-self:center}

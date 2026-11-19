@@ -1,0 +1,857 @@
+@page "/integrity"
+@using System.Globalization
+@using System.Net.Http.Json
+@inject HttpClient Http
+@inject AuthService Auth
+@inject ToastService Toast
+
+@if (!Auth.IsInRole("SuperAdmin"))
+{
+    <div class="int-denied">
+        <div class="int-denied-ico">🔒</div>
+        <h3>دسترسی محدود</h3>
+        <p>بررسی صحت و زنجیرهٔ داده‌ها فقط برای مدیر کل سامانه (SuperAdmin) فعال است.</p>
+        <a href="/dashboard" class="int-back">← بازگشت به داشبورد</a>
+    </div>
+}
+else
+{
+    <div class="int-container">
+
+        <div class="int-top">
+            <div class="int-top-l">
+                <span class="int-ico">🛡️</span>
+                <div>
+                    <h2 class="int-title">صحت و اثر انگشت داده‌ها</h2>
+                    <p class="int-sub">
+                        هر قرائت خام کنتور (شمارندهٔ تجمعی) هنگام ثبت به قرائت قبلی همان دستگاه زنجیر
+                        می‌شود. اگر بعداً یک مقدار عوض شود، یک ردیف حذف شود یا ردیفی جا‌به‌جا درج شود،
+                        زنجیر در همان نقطه پاره می‌شود و همین صفحه آن را نشان می‌دهد.
+                    </p>
+                </div>
+            </div>
+        </div>
+
+        <div class="int-explain">
+            <div class="int-explain-col int-explain-ok">
+                <div class="int-explain-h">✅ چه چیزی را اثبات می‌کند</div>
+                <ul>
+                    <li>مقادیر ثبت‌شده پس از دریافت تغییر نکرده‌اند.</li>
+                    <li>هیچ ردیفی از میانهٔ تاریخ حذف نشده است.</li>
+                    <li>ردیفی به‌صورت دستی جا‌به‌جا اضافه نشده است.</li>
+                    <li>خرابی یا جابه‌جایی داده در همگام‌سازی/بازیابی قابل تشخیص است.</li>
+                </ul>
+            </div>
+            <div class="int-explain-col int-explain-warn">
+                <div class="int-explain-h">⚠️ چه چیزی را اثبات نمی‌کند</div>
+                <ul>
+                    <li>جلوی دستکاری را نمی‌گیرد؛ فقط آن را آشکار می‌کند.</li>
+                    <li>
+                        اگر کسی با دسترسی کامل، کل تاریخ را از نو بسازد و همهٔ هش‌ها را بازمحاسبه کند،
+                        زنجیر به‌تنهایی کافی نیست. برای اثبات به شخص ثالث، باید هش سر زنجیر به‌صورت
+                        دوره‌ای خارج از این دیتابیس مهر/بایگانی شود.
+                    </li>
+                    <li>ردیف‌های قدیمی قبل از فعال‌شدن زنجیر، «بدون زنجیر» گزارش می‌شوند (نه خراب).</li>
+                </ul>
+            </div>
+        </div>
+
+        <div class="int-controls">
+            <label class="int-field">
+                <span>دامنهٔ بررسی</span>
+                <select @bind="_deviceFilter" disabled="@_running">
+                    <option value="">همهٔ دستگاه‌ها</option>
+                    @foreach (var d in _devices)
+                    {
+                        <option value="@d.DeviceId">@d.DeviceId — @d.DisplayName</option>
+                    }
+                </select>
+            </label>
+            <button class="int-btn int-btn--primary" @onclick="Run" disabled="@_running">
+                @(_running ? "در حال بررسی…" : "بررسی زنجیره")
+            </button>
+            <button class="int-btn int-btn--seal" @onclick="() => Anchor()" disabled="@(_running || _anchoring)">
+                @(_anchoring ? "در حال مهر کردن…" : "ثبت اثر انگشت (Anchor)")
+            </button>
+            @if (_report is not null && _report.AnchoredDevices > 0)
+            {
+                <button class="int-btn int-btn--ghost" @onclick="() => ExportAnchors(false)" disabled="@_exporting">
+                    @(_exporting ? "در حال آماده‌سازی…" : "خروجی مهرشده")
+                </button>
+                <button class="int-btn int-btn--ghost" @onclick="() => ExportAnchors(true)" disabled="@_exporting">
+                    @(_exporting ? "در حال آماده‌سازی…" : "بایگانی مهرشده (archive-v1)")
+                </button>
+            }
+            @if (_report is not null)
+            {
+                <label class="int-chk">
+                    <input type="checkbox" @bind="_onlyProblems" />
+                    <span>فقط دستگاه‌های دارای مشکل</span>
+                </label>
+            }
+        </div>
+
+        @if (_report is not null && !_report.AnchorKeyConfigured)
+        {
+            <div class="int-anchor-warn">
+                ⚠️ کلید امضای اثر انگشت تنظیم نشده است (`Integrity:AnchorSigningKey`). اثر انگشت‌ها با
+                کلید عمومی توسعه امضا می‌شوند و «مهر واقعی» نیستند؛ برای تضمین بیرونی، کلید را در
+                متغیر محیطی/گاوصندوق نگه دارید و خروجی مهرشده را بیرون از این سرور بایگانی کنید.
+            </div>
+        }
+
+        @if (_error is not null)
+        {
+            <div class="int-error">@_error</div>
+        }
+
+        @if (_running)
+        {
+            <div class="int-loading">
+                <div class="int-spinner"></div>
+                <span>در حال بازمحاسبهٔ زنجیره؛ برای تاریخچهٔ بزرگ ممکن است چند لحظه طول بکشد.</span>
+            </div>
+        }
+
+        @if (_report is not null)
+        {
+            <div class="int-summary @(_report.FleetIntact ? "int-summary--ok" : "int-summary--bad")">
+                <span class="int-summary-ico">@(_report.FleetIntact ? "✅" : "⛔")</span>
+                <div class="int-summary-b">
+                    <div class="int-summary-t">
+                        @if (_report.FleetIntact)
+                        {
+                            <span>زنجیره سالم است؛ هیچ دستکاری یا پارگی‌ای پیدا نشد.</span>
+                        }
+                        else
+                        {
+                            <span>@Fa(_report.BrokenDevices.ToString()) دستگاه زنجیرهٔ پاره دارد — دادهٔ آن قابل استناد نیست.</span>
+                        }
+                    </div>
+                    <div class="int-summary-d">
+                        بررسی‌شده در: <b>@IranLocalText(_report.CheckedAtUtc)</b>
+                        · دامنه: <b>@(string.IsNullOrEmpty(_report.DeviceFilter) ? "همهٔ دستگاه‌ها" : _report.DeviceFilter)</b>
+                        · ردیف‌های بررسی‌شده: <b>@Fa(_report.TotalRows.ToString("N0", CultureInfo.InvariantCulture))</b>
+                    </div>
+                </div>
+            </div>
+
+            <div class="int-stats">
+                <div class="int-stat">
+                    <div class="int-stat-v">@Fa(_report.DevicesChecked.ToString())</div>
+                    <div class="int-stat-l">دستگاه بررسی‌شده</div>
+                </div>
+                <div class="int-stat int-stat--ok">
+                    <div class="int-stat-v">@Fa(_report.IntactDevices.ToString())</div>
+                    <div class="int-stat-l">زنجیرهٔ سالم</div>
+                </div>
+                <div class="int-stat @(_report.BrokenDevices > 0 ? "int-stat--bad" : "")">
+                    <div class="int-stat-v">@Fa(_report.BrokenDevices.ToString())</div>
+                    <div class="int-stat-l">زنجیرهٔ پاره</div>
+                </div>
+                <div class="int-stat int-stat--warn">
+                    <div class="int-stat-v">@Fa(_report.UnchainedDevices.ToString())</div>
+                    <div class="int-stat-l">بدون زنجیر (قدیمی/بی‌داده)</div>
+                </div>
+                <div class="int-stat">
+                    <div class="int-stat-v">@Fa(_report.ChainedRows.ToString("N0", CultureInfo.InvariantCulture))</div>
+                    <div class="int-stat-l">ردیف زنجیرشده</div>
+                </div>
+                <div class="int-stat int-stat--ok">
+                    <div class="int-stat-v">@Fa(_report.AnchoredDevices.ToString())</div>
+                    <div class="int-stat-l">دارای اثر انگشت مهرشده</div>
+                </div>
+                <div class="int-stat @(_report.AnchorMismatches > 0 ? "int-stat--bad" : "")">
+                    <div class="int-stat-v">@Fa(_report.AnchorMismatches.ToString())</div>
+                    <div class="int-stat-l">ناسازگار با مهر بیرونی</div>
+                </div>
+                <div class="int-stat">
+                    <div class="int-stat-v">@Fa(_report.RetentionRootDevices.ToString())</div>
+                    <div class="int-stat-l">تاریخچهٔ هرس‌شده (مهر ریشه)</div>
+                </div>
+                <div class="int-stat @(_report.RetentionMismatches > 0 ? "int-stat--bad" : "")">
+                    <div class="int-stat-v">@Fa(_report.RetentionMismatches.ToString())</div>
+                    <div class="int-stat-l">ناسازگار با ریشهٔ نگهداشت</div>
+                </div>
+            </div>
+
+            <div class="int-card">
+                <div class="int-card-h">
+                    <span>وضعیت هر دستگاه</span>
+                    <span class="int-card-count">@Fa(VisibleDevices.Count().ToString()) مورد</span>
+                </div>
+
+                @if (!VisibleDevices.Any())
+                {
+                    <div class="int-empty">موردی برای نمایش نیست.</div>
+                }
+                else
+                {
+                    <div class="int-list">
+                        @foreach (var d in VisibleDevices)
+                        {
+                            <div class="int-row @(RowClass(d))">
+                                <div class="int-row-main">
+                                    <span class="int-dev ltr">@d.DeviceId</span>
+                                    <span class="int-badge @BadgeClass(d.Status)">@StatusLabel(d.Status)</span>
+                                    @if (d.AnchorStatus != "None")
+                                    {
+                                        <span class="int-badge @AnchorBadgeClass(d.AnchorStatus)" title="@AnchorTooltip(d)">
+                                            🔏 @AnchorLabel(d.AnchorStatus)
+                                        </span>
+                                    }
+                                    @if (d.RetentionStatus != "None")
+                                    {
+                                        <span class="int-badge @RetentionBadgeClass(d.RetentionStatus)" title="@RetentionTooltip(d)">
+                                            🗄️ @RetentionLabel(d.RetentionStatus)
+                                        </span>
+                                    }
+                                    @if (d.TotalRows == 0)
+                                    {
+                                        <span class="int-mini">بدون داده</span>
+                                    }
+                                    else
+                                    {
+                                        <span class="int-mini">
+                                            @Fa(d.TotalRows.ToString("N0", CultureInfo.InvariantCulture)) ردیف
+                                            · @Fa(d.ChainedRows.ToString("N0", CultureInfo.InvariantCulture)) زنجیرشده
+                                            @if (d.LegacyRows > 0)
+                                            {
+                                                <span> · @Fa(d.LegacyRows.ToString("N0", CultureInfo.InvariantCulture)) قدیمی</span>
+                                            }
+                                        </span>
+                                    }
+                                </div>
+
+                                @if (d.Status == "Intact" && !string.IsNullOrEmpty(d.HeadHash))
+                                {
+                                    <div class="int-row-meta">
+                                        <span class="int-meta-l">سر زنجیر</span>
+                                        <code class="int-hash ltr" title="@d.HeadHash">@ShortHash(d.HeadHash)</code>
+                                        @if (d.HeadTicks is long ht)
+                                        {
+                                            <span class="int-meta-d">آخرین ردیف: @TicksText(ht)</span>
+                                        }
+                                    </div>
+                                }
+                                else if (d.Status == "Broken")
+                                {
+                                    <div class="int-row-break">
+                                        <div class="int-break-t">⛔ @BreakLabel(d.BreakReason)</div>
+                                        <div class="int-break-d">
+                                            @if (d.FirstBreakTicks is long bt)
+                                            {
+                                                <span>نخستین پارگی در: <b>@TicksText(bt)</b> (ردیف @Fa(d.FirstBreakRow?.ToString() ?? "-"))</span>
+                                            }
+                                        </div>
+                                        @if (!string.IsNullOrEmpty(d.BreakExpected) || !string.IsNullOrEmpty(d.BreakActual))
+                                        {
+                                            <div class="int-break-hashes">
+                                                <span class="int-meta-l">انتظار</span>
+                                                <code class="int-hash ltr">@ShortHash(d.BreakExpected)</code>
+                                                <span class="int-meta-l">ثبت‌شده</span>
+                                                <code class="int-hash int-hash--bad ltr">@ShortHash(d.BreakActual)</code>
+                                            </div>
+                                        }
+                                    </div>
+                                }
+
+                                @if (d.AnchorStatus != "None" && !string.IsNullOrEmpty(d.AnchoredHeadHash))
+                                {
+                                    <div class="int-anchor-meta @(d.AnchorStatus == "Mismatch" ? "int-anchor-meta--bad" : "")">
+                                        <span class="int-meta-l">اثر انگشت بیرونی</span>
+                                        <code class="int-hash ltr" title="@d.AnchoredHeadHash">@ShortHash(d.AnchoredHeadHash)</code>
+                                        @if (d.AnchoredHeadTicks is long at)
+                                        {
+                                            <span class="int-meta-d">مهرشده در: @TicksText(at)</span>
+                                        }
+                                        @if (d.AnchoredAtUtc is DateTime created)
+                                        {
+                                            <span class="int-meta-d">ثبت: @IranLocalText(created)</span>
+                                        }
+                                        @if (d.AnchorStatus == "Mismatch")
+                                        {
+                                            <span class="int-anchor-flag">⛔ تاریخچه دیگر شامل سر مهرشده نیست</span>
+                                        }
+                                        else if (!d.AnchorSignatureValid)
+                                        {
+                                            <span class="int-anchor-flag">⛔ امضای اثر انگشت معتبر نیست</span>
+                                        }
+                                        @if (!string.IsNullOrEmpty(d.AnchorNote))
+                                        {
+                                            <span class="int-anchor-note">⚠️ مهر اجباری: @d.AnchorNote</span>
+                                        }
+                                    </div>
+                                }
+
+                                @if (d.RetentionStatus != "None")
+                                {
+                                    <div class="int-anchor-meta @(d.RetentionStatus is "Mismatch" or "InvalidSignature" ? "int-anchor-meta--bad" : "")">
+                                        <span class="int-meta-l">ریشهٔ نگهداشت</span>
+                                        @if (d.RetentionPrunedRows is int pruned)
+                                        {
+                                            <span class="int-meta-d">
+                                                @Fa(pruned.ToString("N0", CultureInfo.InvariantCulture)) ردیف قدیمی حذف شده
+                                            </span>
+                                        }
+                                        @if (d.RetentionFirstRetainedTicks is long frt)
+                                        {
+                                            <span class="int-meta-d">شروع تاریخچه: @TicksText(frt)</span>
+                                        }
+                                        @if (d.RetentionAtUtc is DateTime retAt)
+                                        {
+                                            <span class="int-meta-d">مهر ریشه: @IranLocalText(retAt)</span>
+                                        }
+                                        @if (d.RetentionStatus == "Mismatch")
+                                        {
+                                            <span class="int-anchor-flag">⛔ شروع تاریخچه با مرز مهرشدهٔ نگهداشت نمی‌خواند</span>
+                                        }
+                                        else if (!d.RetentionSignatureValid)
+                                        {
+                                            <span class="int-anchor-flag">⛔ امضای ریشهٔ نگهداشت معتبر نیست</span>
+                                        }
+                                        @if (!string.IsNullOrEmpty(d.RetentionNote))
+                                        {
+                                            <span class="int-anchor-note">یادداشت نگهداشت: @d.RetentionNote</span>
+                                        }
+                                    </div>
+                                }
+                            </div>
+                        }
+                    </div>
+                }
+            </div>
+        }
+
+        @if (_forceOpen)
+        {
+            <div class="int-modal-back" @onclick="CancelForcedAnchor">
+                <div class="int-modal" @onclick:stopPropagation="true">
+                    <div class="int-modal-h">
+                        <span>⚠️ مهر مجدد بعد از مهر شکسته</span>
+                        <button class="int-modal-x" @onclick="CancelForcedAnchor" type="button">✕</button>
+                    </div>
+                    <p class="int-modal-note">
+                        برای @Fa(_forceBlockedCount.ToString()) دستگاه، تاریخچه دیگر شامل سر مهرشده
+                        نیست (یا امضای آن معتبر نیست). مهر زدن مجدد هشدار را پاک می‌کند، بنابراین
+                        فقط بعد از بررسی کامل و با دلیل مکتوب انجام می‌شود. مهر قبلی هرگز حذف
+                        نمی‌شود و دلیل شما روی مهر جدید ثبت می‌گردد.
+                    </p>
+                    <textarea class="int-export" rows="4" placeholder="دلیل مهر مجدد (مثلاً: بازگردانی از نسخهٔ پشتیبان روز …)"
+                              @bind="_forceReason" @bind:event="oninput"></textarea>
+                    <div class="int-modal-actions">
+                        <button class="int-btn int-btn--seal" @onclick="ConfirmForcedAnchor" disabled="@_anchoring" type="button">
+                            @(_anchoring ? "در حال ثبت…" : "ثبت مهر اجباری")
+                        </button>
+                        <button class="int-btn int-btn--ghost" @onclick="CancelForcedAnchor" type="button">انصراف</button>
+                    </div>
+                </div>
+            </div>
+        }
+
+        @if (_exportText is not null)
+        {
+            <div class="int-modal-back" @onclick="CloseExport">
+                <div class="int-modal" @onclick:stopPropagation="true">
+                    <div class="int-modal-h">
+                        <span>خروجی مهرشدهٔ اثر انگشت‌ها</span>
+                        <button class="int-modal-x" @onclick="CloseExport" type="button">✕</button>
+                    </div>
+                    <p class="int-modal-note">
+                        این متن را بیرون از این سرور (فایل، ایمیل، بایگانی سازمانی) نگه دارید.
+                        هر خط شامل دستگاه، سر زنجیر، تعداد ردیف و امضای HMAC است؛ برای اثبات
+                        بعدی باید متن را همراه کلید امضا نگه داشت.
+                    </p>
+                    <textarea class="int-export" readonly rows="12" value="@_exportText"></textarea>
+                    <div class="int-modal-actions">
+                        <button class="int-btn int-btn--ghost" @onclick="CloseExport" type="button">بستن</button>
+                    </div>
+                </div>
+            </div>
+        }
+    </div>
+}
+
+@code {
+    private const int IranOffsetMinutes = 210;
+
+    private List<DeviceRef> _devices = new();
+    private Report? _report;
+    private string _deviceFilter = "";
+    private bool _running;
+    private bool _onlyProblems;
+    private bool _anchoring;
+    private bool _exporting;
+    private bool _forceOpen;
+    private int _forceBlockedCount;
+    private string _forceReason = "";
+    private string? _error;
+    private string? _exportText;
+
+    private IEnumerable<DeviceChain> VisibleDevices =>
+        _report is null
+            ? Enumerable.Empty<DeviceChain>()
+            : (_onlyProblems
+                ? _report.Devices.Where(d =>
+                    d.Status == "Broken"
+                    || d.AnchorStatus == "Mismatch"
+                    || d.AnchorStatus == "InvalidSignature"
+                    || d.AnchorStatus is "None" && d.Status == "Intact")
+                : _report.Devices);
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (!Auth.IsInRole("SuperAdmin")) return;
+        try
+        {
+            _devices = await Http.GetFromJsonAsync<List<DeviceRef>>("api/v2/devices") ?? new();
+        }
+        catch { /* the device filter is a convenience; verification still works without it */ }
+    }
+
+    private async Task Run()
+    {
+        if (_running) return;
+        _running = true;
+        _error = null;
+        StateHasChanged();
+
+        try
+        {
+            var url = "api/v2/admin/energy/integrity";
+            if (!string.IsNullOrEmpty(_deviceFilter))
+                url += "?deviceId=" + Uri.EscapeDataString(_deviceFilter);
+
+            var report = await Http.GetFromJsonAsync<Report>(url);
+            if (report is null)
+            {
+                _error = "پاسخ سرور خالی بود.";
+            }
+            else
+            {
+                _report = report;
+                _onlyProblems = !report.FleetIntact;
+                if (!report.FleetIntact)
+                    Toast.ShowError("زنجیرهٔ دادهٔ حداقل یک دستگاه پاره است؛ جزئیات را ببینید");
+                else if (report.ChainedRows == 0)
+                    Toast.ShowWarning("هنوز هیچ ردیف زنجیرشده‌ای ثبت نشده است");
+                else
+                    Toast.ShowSuccess("زنجیرهٔ داده سالم است");
+            }
+        }
+        catch (Exception)
+        {
+            _error = "بررسی انجام نشد. دسترسی یا اتصال سرور را بررسی کنید.";
+        }
+        finally
+        {
+            _running = false;
+            StateHasChanged();
+        }
+    }
+
+    private async Task Anchor(bool force = false)
+    {
+        if (_anchoring || _running) return;
+        _anchoring = true;
+        _error = null;
+        StateHasChanged();
+
+        try
+        {
+            var url = "api/v2/admin/energy/anchors";
+            var q = new List<string>();
+            if (!string.IsNullOrEmpty(_deviceFilter))
+                q.Add("deviceId=" + Uri.EscapeDataString(_deviceFilter));
+            if (force)
+            {
+                q.Add("force=true");
+                q.Add("reason=" + Uri.EscapeDataString(_forceReason.Trim()));
+            }
+            if (q.Count > 0) url += "?" + string.Join("&", q);
+
+            using var res = await Http.PostAsync(url, null);
+            if (!res.IsSuccessStatusCode)
+            {
+                _error = "ثبت اثر انگشت انجام نشد. دسترسی یا وضعیت زنجیره را بررسی کنید.";
+                return;
+            }
+
+            var created = await res.Content.ReadFromJsonAsync<AnchorResult>();
+            if (created is null)
+            {
+                _error = "پاسخ سرور خالی بود.";
+                return;
+            }
+
+            if (created.Blocked.Count > 0)
+            {
+                // A broken seal is never overwritten by a routine seal: the operator must
+                // acknowledge the rewrite with a written reason.
+                _forceOpen = true;
+            }
+            else if (created.AnchorsCreated == 0)
+            {
+                Toast.ShowWarning("اثر انگشت جدیدی ثبت نشد: زنجیره پاره/خالی است یا سر زنجیر قبلاً مهر شده است");
+            }
+            else
+            {
+                Toast.ShowSuccess($"برای {Fa(created.AnchorsCreated.ToString())} دستگاه اثر انگشت امضا شد");
+                _forceOpen = false;
+                _forceReason = "";
+            }
+
+            _forceBlockedCount = created.Blocked.Count;
+        }
+        catch (Exception)
+        {
+            _error = "ثبت اثر انگشت انجام نشد. اتصال سرور را بررسی کنید.";
+        }
+        finally
+        {
+            _anchoring = false;
+            StateHasChanged();
+        }
+
+        await Run();
+    }
+
+    private async Task ConfirmForcedAnchor()
+    {
+        if (string.IsNullOrWhiteSpace(_forceReason))
+        {
+            _error = "برای مهر مجدد اجباری، دلیل را بنویسید.";
+            return;
+        }
+
+        await Anchor(force: true);
+    }
+
+    private void CancelForcedAnchor()
+    {
+        _forceOpen = false;
+        _forceReason = "";
+    }
+
+    private async Task ExportAnchors(bool archive)
+    {
+        if (_exporting) return;
+        _exporting = true;
+        _error = null;
+        StateHasChanged();
+
+        try
+        {
+            var url = archive
+                ? "api/v2/admin/energy/anchors/archive"
+                : "api/v2/admin/energy/anchors/export";
+            if (!string.IsNullOrEmpty(_deviceFilter))
+                url += "?deviceId=" + Uri.EscapeDataString(_deviceFilter);
+
+            _exportText = await Http.GetStringAsync(url);
+        }
+        catch (Exception)
+        {
+            _error = archive
+                ? "تهیهٔ بایگانی مهرشده انجام نشد. دسترسی یا اتصال سرور را بررسی کنید."
+                : "تهیهٔ خروجی مهرشده انجام نشد. دسترسی یا اتصال سرور را بررسی کنید.";
+        }
+        finally
+        {
+            _exporting = false;
+            StateHasChanged();
+        }
+    }
+
+    private void CloseExport() => _exportText = null;
+
+    private static string AnchorLabel(string? status) => status switch
+    {
+        "Matches" => "مطابق مهر",
+        "Extended" => "توسعهٔ مهرشده",
+        "Mismatch" => "ناسازگار",
+        "InvalidSignature" => "امضای نامعتبر",
+        _ => "بدون مهر"
+    };
+
+    private static string AnchorBadgeClass(string? status) => status switch
+    {
+        "Matches" => "int-badge--ok",
+        "Extended" => "int-badge--ok",
+        "Mismatch" => "int-badge--bad",
+        "InvalidSignature" => "int-badge--bad",
+        _ => "int-badge--idle"
+    };
+
+    private static string AnchorTooltip(DeviceChain d) =>
+        d.AnchorStatus switch
+        {
+            "Matches" => "سر زنجیر دقیقاً همان چیزی است که قبلاً امضا شده",
+            "Extended" => "سر مهرشده هنوز در تاریخچه هست و زنجیر بعد از آن رشد کرده",
+            "Mismatch" => "تاریخچه دیگر شامل سر مهرشده نیست — احتمال بازنویسی",
+            "InvalidSignature" => "امضای رکورد مهر با کلید فعلی هم‌خوانی ندارد",
+            _ => "برای این دستگاه اثر انگشتی ثبت نشده است"
+        };
+
+    private static string RetentionLabel(string? status) => status switch
+    {
+        "Verified" => "هرس‌شدهٔ مهرشده",
+        "Mismatch" => "مرز ناسازگار",
+        "InvalidSignature" => "امضای ریشه نامعتبر",
+        _ => "بدون ریشه"
+    };
+
+    private static string RetentionBadgeClass(string? status) => status switch
+    {
+        "Verified" => "int-badge--ok",
+        "Mismatch" => "int-badge--bad",
+        "InvalidSignature" => "int-badge--bad",
+        _ => "int-badge--idle"
+    };
+
+    private static string RetentionTooltip(DeviceChain d) =>
+        d.RetentionStatus switch
+        {
+            "Verified" => "ردیف‌های قدیمی با مهر امضاشده حذف شده‌اند و شروع تاریخچهٔ باقی‌مانده دقیقاً همان مرز مهرشده است",
+            "Mismatch" => "شروع تاریخچه دیگر همان ردیفی نیست که هنگام هرس مهر شده بود — حذف بیشتر یا جابه‌جایی",
+            "InvalidSignature" => "امضای رکورد ریشهٔ نگهداشت با کلید فعلی هم‌خوانی ندارد",
+            _ => "این دستگاه هرس نشده است"
+        };
+
+    private static string StatusLabel(string status) => status switch
+    {
+        "Intact" => "سالم",
+        "Broken" => "پاره",
+        _ => "بدون زنجیر"
+    };
+
+    private static string BadgeClass(string status) => status switch
+    {
+        "Intact" => "int-badge--ok",
+        "Broken" => "int-badge--bad",
+        _ => "int-badge--idle"
+    };
+
+    private static string RowClass(DeviceChain d) => d.Status switch
+    {
+        "Intact" => "int-row--ok",
+        "Broken" => "int-row--bad",
+        _ => ""
+    };
+
+    private static string BreakLabel(string? reason) => reason switch
+    {
+        "hash_mismatch" => "مقدار ذخیره‌شده تغییر کرده است",
+        "prev_mismatch" => "ردیفی حذف یا جا‌به‌جا درج شده است",
+        "missing_hash" => "ردیف بدون هش ثبت شده است",
+        "retention_root_mismatch" => "شروع تاریخچه با مرز مهرشدهٔ نگهداشت نمی‌خواند",
+        "retention_root_invalid_signature" => "امضای ریشهٔ نگهداشت معتبر نیست",
+        "history_truncated" => "کل تاریخچهٔ مهرشده حذف شده است",
+        _ => "زنجیره پاره شده است"
+    };
+
+    private static string ShortHash(string? hash) =>
+        string.IsNullOrEmpty(hash) ? "-" : hash[..Math.Min(16, hash.Length)] + "…";
+
+    private string TicksText(long ticks)
+    {
+        var utc = new DateTime(ticks, DateTimeKind.Utc);
+        var local = utc.AddMinutes(IranOffsetMinutes);
+        return Fa(local.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
+    }
+
+    private string IranLocalText(DateTime utc) =>
+        Fa(DateTime.SpecifyKind(utc, DateTimeKind.Utc).AddMinutes(IranOffsetMinutes)
+            .ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture));
+
+    private static string Fa(string s)
+    {
+        if (string.IsNullOrEmpty(s)) return s;
+        var sb = new System.Text.StringBuilder(s.Length);
+        foreach (var ch in s)
+            sb.Append(ch is >= '0' and <= '9' ? (char)('\u06F0' + (ch - '0')) : ch);
+        return sb.ToString();
+    }
+
+    private class DeviceRef
+    {
+        public string DeviceId { get; set; } = "";
+        public string DisplayName { get; set; } = "";
+    }
+
+    private class Report
+    {
+        public DateTime CheckedAtUtc { get; set; }
+        public string? DeviceFilter { get; set; }
+        public int DevicesChecked { get; set; }
+        public int IntactDevices { get; set; }
+        public int BrokenDevices { get; set; }
+        public int UnchainedDevices { get; set; }
+        public long TotalRows { get; set; }
+        public long ChainedRows { get; set; }
+        public bool FleetIntact { get; set; }
+        public int AnchoredDevices { get; set; }
+        public int AnchorMismatches { get; set; }
+        public int RetentionRootDevices { get; set; }
+        public int RetentionMismatches { get; set; }
+        public bool AnchorKeyConfigured { get; set; }
+        public List<DeviceChain> Devices { get; set; } = new();
+    }
+
+    private class AnchorResult
+    {
+        public int AnchorsCreated { get; set; }
+        public List<string> Skipped { get; set; } = new();
+        public List<string> Blocked { get; set; } = new();
+    }
+
+    private class DeviceChain
+    {
+        public string DeviceId { get; set; } = "";
+        public int TotalRows { get; set; }
+        public int ChainedRows { get; set; }
+        public int LegacyRows { get; set; }
+        public string Status { get; set; } = "";
+        public string? HeadHash { get; set; }
+        public long? HeadTicks { get; set; }
+        public int? FirstBreakRow { get; set; }
+        public long? FirstBreakTicks { get; set; }
+        public string? BreakReason { get; set; }
+        public string? BreakExpected { get; set; }
+        public string? BreakActual { get; set; }
+        public string AnchorStatus { get; set; } = "None";
+        public string? AnchoredHeadHash { get; set; }
+        public long? AnchoredHeadTicks { get; set; }
+        public DateTime? AnchoredAtUtc { get; set; }
+        public int? AnchoredRowCount { get; set; }
+        public bool AnchorSignatureValid { get; set; }
+        public string? AnchorNote { get; set; }
+        public string RetentionStatus { get; set; } = "None";
+        public int? RetentionPrunedRows { get; set; }
+        public long? RetentionFirstRetainedTicks { get; set; }
+        public DateTime? RetentionAtUtc { get; set; }
+        public string? RetentionNote { get; set; }
+        public bool RetentionSignatureValid { get; set; }
+    }
+}
+
+<style>
+    .int-container { padding: 4px 2px 40px; }
+
+    .int-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 16px; }
+    .int-top-l { display: flex; gap: 12px; }
+    .int-ico { font-size: 26px; line-height: 1; }
+    .int-title { margin: 0 0 4px; font-size: 19px; font-weight: 800; color: var(--text); }
+    .int-sub { margin: 0; font-size: 12.5px; line-height: 1.9; color: var(--text-secondary); max-width: 780px; }
+
+    .int-explain { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 16px; }
+    @@media (max-width: 900px) { .int-explain { grid-template-columns: 1fr; } }
+    .int-explain-col { border-radius: 12px; padding: 12px 14px; font-size: 12px; line-height: 1.95; }
+    .int-explain-ok { background: var(--green-bg); border: 1px solid rgba(16,185,129,.28); color: #065f46; }
+    .int-explain-warn { background: rgba(245,158,11,.09); border: 1px solid rgba(245,158,11,.32); color: #92400e; }
+    .int-explain-h { font-weight: 800; margin-bottom: 6px; }
+    .int-explain-col ul { margin: 0; padding-inline-start: 18px; }
+    .int-explain-col li { margin: 2px 0; }
+
+    .int-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; margin-bottom: 16px; }
+    .int-field { display: flex; flex-direction: column; gap: 4px; min-width: 260px; }
+    .int-field > span { font-size: 11px; color: var(--text-secondary); }
+    .int-field select { padding: 9px 10px; border: 1px solid var(--border); border-radius: 9px; font-family: var(--font); font-size: 12.5px; background: var(--bg-body,#fff); color: var(--text); }
+    .int-btn { border: none; border-radius: 10px; cursor: pointer; font-family: var(--font); font-size: 13px; font-weight: 700; padding: 10px 18px; transition: .15s; }
+    .int-btn--primary { background: var(--blue); color: #fff; }
+    .int-btn--primary:hover { filter: brightness(1.05); }
+    .int-btn:disabled { opacity: .6; cursor: not-allowed; }
+    .int-chk { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-secondary); }
+
+    .int-error { background: var(--red-bg); color: var(--red); border-radius: 10px; padding: 10px 12px; font-size: 12.5px; margin-bottom: 12px; font-weight: 700; }
+
+    .int-loading { display: flex; align-items: center; gap: 10px; font-size: 12.5px; color: var(--text-secondary); margin-bottom: 12px; }
+    .int-spinner { width: 16px; height: 16px; border-radius: 50%; border: 2px solid var(--border); border-top-color: var(--blue); animation: int-spin .8s linear infinite; }
+    @@keyframes int-spin { to { transform: rotate(360deg); } }
+
+    .int-summary { display: flex; gap: 12px; align-items: center; border-radius: 12px; padding: 12px 14px; margin-bottom: 14px; }
+    .int-summary--ok { background: var(--green-bg); border: 1px solid rgba(16,185,129,.3); }
+    .int-summary--bad { background: var(--red-bg); border: 1px solid rgba(239,68,68,.3); }
+    .int-summary-ico { font-size: 22px; }
+    .int-summary-t { font-size: 13.5px; font-weight: 800; color: var(--text); }
+    .int-summary-d { font-size: 11.5px; color: var(--text-secondary); margin-top: 3px; line-height: 1.8; }
+
+    .int-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin-bottom: 16px; }
+    .int-stat { background: var(--bg-card,#fff); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
+    .int-stat-v { font-size: 20px; font-weight: 800; color: var(--text); }
+    .int-stat-l { font-size: 11px; color: var(--text-secondary); margin-top: 2px; }
+    .int-stat--ok .int-stat-v { color: var(--green); }
+    .int-stat--bad .int-stat-v { color: var(--red); }
+    .int-stat--warn .int-stat-v { color: #b45309; }
+
+    .int-card { background: var(--bg-card,#fff); border: 1px solid var(--border); border-radius: 14px; overflow: hidden; }
+    .int-card-h { display: flex; justify-content: space-between; align-items: center; padding: 12px 14px; border-bottom: 1px solid var(--border); font-size: 13px; font-weight: 800; }
+    .int-card-count { font-size: 11px; color: var(--text-secondary); font-weight: 600; }
+    .int-empty { padding: 22px; text-align: center; color: var(--text-secondary); font-size: 12.5px; }
+    .int-list { display: flex; flex-direction: column; }
+    .int-row { padding: 10px 14px; border-bottom: 1px solid var(--border); }
+    .int-row:last-child { border-bottom: none; }
+    .int-row--bad { background: rgba(239,68,68,.05); }
+    .int-row-main { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+    .int-dev { font-size: 12.5px; font-weight: 800; color: var(--text); }
+    .int-mini { font-size: 11px; color: var(--text-secondary); }
+    .int-badge { font-size: 10px; font-weight: 800; padding: 3px 8px; border-radius: 20px; }
+    .int-badge--ok { background: var(--green-bg); color: var(--green); }
+    .int-badge--bad { background: var(--red-bg); color: var(--red); }
+    .int-badge--idle { background: var(--bg-alt,#f1f5f9); color: var(--text-secondary); }
+    .int-row-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+    .int-meta-l { font-size: 10.5px; color: var(--text-secondary); }
+    .int-meta-d { font-size: 11px; color: var(--text-secondary); }
+    .int-hash { font-size: 10.5px; background: var(--bg-alt,#f8fafc); border: 1px solid var(--border); border-radius: 6px; padding: 2px 6px; color: var(--text); }
+    .int-hash--bad { background: var(--red-bg); color: var(--red); border-color: rgba(239,68,68,.3); }
+    .int-row-break { margin-top: 7px; }
+    .int-break-t { font-size: 12px; font-weight: 800; color: var(--red); }
+    .int-break-d { font-size: 11.5px; color: var(--text-secondary); margin-top: 3px; }
+    .int-break-hashes { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; margin-top: 5px; }
+
+    .int-denied { max-width: 460px; margin: 60px auto; text-align: center; background: var(--bg-card,#fff); border: 1px solid var(--border); border-radius: 16px; padding: 32px; }
+    .int-denied-ico { font-size: 36px; margin-bottom: 8px; }
+    .int-denied h3 { margin: 0 0 8px; color: var(--text); }
+    .int-denied p { font-size: 12.5px; color: var(--text-secondary); line-height: 1.9; }
+    .int-back { display: inline-block; margin-top: 14px; color: var(--blue); font-weight: 700; text-decoration: none; font-size: 12.5px; }
+
+    .int-btn--seal { background: #0f766e; color: #fff; }
+    .int-btn--seal:hover { filter: brightness(1.06); }
+    .int-btn--ghost { background: transparent; color: var(--text); border: 1px solid var(--border); }
+    .int-btn--ghost:hover { background: var(--bg-alt,#f1f5f9); }
+
+    .int-anchor-warn {
+        background: rgba(245,158,11,.1); border: 1px solid rgba(245,158,11,.35);
+        color: #92400e; border-radius: 10px; padding: 9px 12px; font-size: 12px;
+        line-height: 1.9; margin-bottom: 14px;
+    }
+
+    .int-anchor-meta {
+        display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+        margin-top: 6px; padding: 6px 8px; border-radius: 8px;
+        background: rgba(15,118,110,.06); border: 1px dashed rgba(15,118,110,.35);
+    }
+    .int-anchor-meta--bad { background: rgba(239,68,68,.07); border-color: rgba(239,68,68,.4); }
+    .int-anchor-flag { font-size: 11.5px; font-weight: 800; color: var(--red); }
+    .int-anchor-note { font-size: 11.5px; font-weight: 700; color: #92400e; }
+
+    .int-modal-back {
+        position: fixed; inset: 0; background: rgba(15,23,42,.55);
+        display: flex; align-items: center; justify-content: center; z-index: 1000; padding: 18px;
+    }
+    .int-modal {
+        background: var(--bg-card,#fff); border-radius: 14px; width: min(780px, 100%);
+        max-height: 88vh; overflow: auto; padding: 16px;
+        box-shadow: 0 22px 60px rgba(2,6,23,.3);
+    }
+    .int-modal-h { display: flex; justify-content: space-between; align-items: center; font-size: 14px; font-weight: 800; }
+    .int-modal-x { background: transparent; border: none; font-size: 16px; cursor: pointer; color: var(--text-secondary); }
+    .int-modal-note { font-size: 12px; line-height: 1.9; color: var(--text-secondary); margin: 10px 0; }
+    .int-export {
+        width: 100%; box-sizing: border-box; font-family: ui-monospace, Consolas, monospace;
+        font-size: 11px; line-height: 1.7; direction: ltr; text-align: left;
+        border: 1px solid var(--border); border-radius: 8px; padding: 10px;
+        background: var(--bg-alt,#f8fafc); color: var(--text); resize: vertical;
+    }
+    .int-modal-actions { display: flex; justify-content: flex-start; margin-top: 10px; }
+</style>

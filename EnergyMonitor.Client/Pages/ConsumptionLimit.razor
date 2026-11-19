@@ -48,6 +48,17 @@
             </select>
         </div>
 
+        <div class="cns-center-sel">
+            <label class="cns-sel-lbl">دستگاه</label>
+            <select class="cns-sel" value="@_selectedDeviceId" @onchange="OnDeviceChanged">
+                <option value="">همه دستگاه‌ها</option>
+                @foreach (var d in _devices) { <option value="@d.DeviceId">@d.DisplayName</option> }
+            </select>
+            <button class="cns-btn cns-btn-add" @onclick="LoadLimits" disabled="@_loading" style="padding:8px 14px;font-size:12px">
+                @(_loading ? "..." : "نمایش محدودیت‌ها")
+            </button>
+        </div>
+
         @if (_limits.Count == 0)
         {
             <div class="cns-empty">
@@ -65,10 +76,10 @@
                         <div class="cns-card-bar"></div>
                         <div class="cns-card-body">
                             <div class="cns-card-top">
-                                <div class="cns-card-type">@l.LimitType</div>
+                                <div class="cns-card-type">@LimitTypeLabel(l.LimitType)</div>
                                 <span class="cns-card-badge @(l.IsActive ? "cns-badge-on" : "cns-badge-off")">@(l.IsActive ? "فعال" : "غیرفعال")</span>
                             </div>
-                            <div class="cns-card-period">@l.PeriodType</div>
+                            <div class="cns-card-period">@PeriodTypeLabel(l.PeriodType)</div>
                             <div class="cns-card-info">
                                 <div class="cns-card-i">
                                     <span class="cns-card-il">حداکثر مجاز</span>
@@ -130,15 +141,24 @@
                 <div class="cns-fg">
                     <label class="cns-fl">نوع محدودیت</label>
                     <select @bind="_form.LimitType" class="cns-fi">
-                        <option>Consumption</option>
-                        <option>Power</option>
+                        <option value="Consumption">مصرف (kWh)</option>
+                        <option value="Power">توان (kW)</option>
+                    </select>
+                </div>
+                <div class="cns-fg">
+                    <label class="cns-fl">دستگاه</label>
+                    <select @bind="_form.DeviceId" class="cns-fi">
+                        <option value="">کل مرکز</option>
+                        @foreach (var d in _devices) { <option value="@d.DeviceId">@d.DisplayName</option> }
                     </select>
                 </div>
                 <div class="cns-fg">
                     <label class="cns-fl">دوره</label>
                     <select @bind="_form.PeriodType" class="cns-fi">
-                        <option>Daily</option>
-                        <option>Monthly</option>
+                        <option value="Daily">روزانه</option>
+                        <option value="Weekly">هفتگی</option>
+                        <option value="Monthly">ماهانه</option>
+                        <option value="Bimonthly">دوماهه</option>
                     </select>
                 </div>
                 <div class="cns-fg">
@@ -201,6 +221,8 @@ else
     private Guid _editingId;
     private List<CenterRef> _centers = new();
     private Guid _selectedCenterId;
+    private List<DeviceInfoDto> _devices = new();
+    private string _selectedDeviceId = "";
     private List<LimitItem> _limits = new();
     private LimitForm _form = new();
     private LimitItem? _deleteTarget;
@@ -212,7 +234,11 @@ else
             try
             {
                 _centers = await Http.GetFromJsonAsync<List<CenterRef>>("api/v2/centers") ?? new();
-                if (_centers.Count > 0) { _selectedCenterId = _centers[0].Id; await LoadLimits(); }
+                if (_centers.Count > 0)
+                {
+                    _selectedCenterId = _centers[0].Id;
+                    await LoadDevices();
+                }
             }
             catch { Toast.ShowError("خطا در دریافت اطلاعات"); }
             _loading = false;
@@ -222,14 +248,39 @@ else
     private async Task OnCenterChanged(ChangeEventArgs e)
     {
         if (Guid.TryParse(e.Value?.ToString(), out var id))
-        { _selectedCenterId = id; await LoadLimits(); StateHasChanged(); }
+        {
+            _selectedCenterId = id;
+            _selectedDeviceId = "";
+            _devices = new();
+            _limits = new();
+            _loading = true;
+            StateHasChanged();
+            await LoadDevices();
+            _loading = false;
+            StateHasChanged();
+        }
+    }
+
+    private async Task OnDeviceChanged(ChangeEventArgs e)
+    {
+        _selectedDeviceId = e.Value?.ToString() ?? "";
+    }
+
+    private async Task LoadDevices()
+    {
+        try
+        {
+            _devices = await Http.GetFromJsonAsync<List<DeviceInfoDto>>($"api/v2/devices/by-center/{_selectedCenterId}") ?? new();
+        }
+        catch { }
     }
 
     private async Task LoadLimits()
     {
+        var devParam = string.IsNullOrEmpty(_selectedDeviceId) ? "" : $"&deviceId={_selectedDeviceId}";
         try
         {
-            _limits = await Http.GetFromJsonAsync<List<LimitItem>>($"api/v2/limits/by-center/{_selectedCenterId}") ?? new();
+            _limits = await Http.GetFromJsonAsync<List<LimitItem>>($"api/v2/limits/by-center/{_selectedCenterId}{devParam}") ?? new();
         }
         catch { Toast.ShowError("خطا در دریافت محدودیت‌ها"); }
     }
@@ -239,11 +290,27 @@ else
     private void OpenEdit(LimitItem l)
     {
         _editingId = l.Id;
-        _form = new LimitForm { LimitType = l.LimitType, PeriodType = l.PeriodType, MaxValue = l.MaxValue, AlertThresholdPercent = l.AlertThresholdPercent, IsActive = l.IsActive };
+        _form = new LimitForm { LimitType = l.LimitType, PeriodType = l.PeriodType, MaxValue = l.MaxValue, AlertThresholdPercent = l.AlertThresholdPercent, IsActive = l.IsActive, DeviceId = l.DeviceId };
         _showModal = true;
     }
 
     private void ConfirmDelete(LimitItem l) => _deleteTarget = l;
+
+    private static string LimitTypeLabel(string v) => v switch
+    {
+        "Consumption" => "مصرف (kWh)",
+        "Power" => "توان (kW)",
+        _ => v
+    };
+
+    private static string PeriodTypeLabel(string v) => v switch
+    {
+        "Daily" => "روزانه",
+        "Weekly" => "هفتگی",
+        "Monthly" => "ماهانه",
+        "Bimonthly" => "دوماهه",
+        _ => v
+    };
 
     private async Task Save()
     {
@@ -256,8 +323,28 @@ else
                 resp = await Http.PostAsJsonAsync("api/v2/limits", _form);
             else
                 resp = await Http.PutAsJsonAsync($"api/v2/limits/{_editingId}", _form);
-            if (resp.IsSuccessStatusCode) { _showModal = false; Toast.ShowSuccess(_editingId == Guid.Empty ? "محدودیت با موفقیت ایجاد شد" : "محدودیت با موفقیت ویرایش شد"); await LoadLimits(); }
-            else { Toast.ShowError("خطا در ذخیره"); }
+            if (resp.IsSuccessStatusCode)
+            {
+                _showModal = false;
+                Toast.ShowSuccess(_editingId == Guid.Empty ? "محدودیت با موفقیت ایجاد شد" : "محدودیت با موفقیت ویرایش شد");
+                await LoadLimits();
+            }
+            else
+            {
+                var msg = "خطا در ذخیره محدودیت";
+                try
+                {
+                    var body = await resp.Content.ReadAsStringAsync();
+                    if (!string.IsNullOrWhiteSpace(body))
+                    {
+                        using var doc = System.Text.Json.JsonDocument.Parse(body);
+                        if (doc.RootElement.TryGetProperty("error", out var err))
+                            msg = err.GetString() ?? msg;
+                    }
+                }
+                catch { }
+                Toast.ShowError(msg);
+            }
         }
         catch { Toast.ShowError("خطا در ارتباط با سرور"); }
         finally { _saving = false; }
@@ -271,8 +358,9 @@ else
     }
 
     public class CenterRef { public Guid Id { get; set; } public string Name { get; set; } = ""; }
-    public class LimitItem { public Guid Id { get; set; } public Guid CenterId { get; set; } public string LimitType { get; set; } = ""; public string PeriodType { get; set; } = ""; public double MaxValue { get; set; } public double AlertThresholdPercent { get; set; } public bool IsActive { get; set; } }
-    public class LimitForm { public Guid CenterId { get; set; } public string LimitType { get; set; } = "Consumption"; public string PeriodType { get; set; } = "Monthly"; public double MaxValue { get; set; } public double AlertThresholdPercent { get; set; } = 80; public bool IsActive { get; set; } = true; }
+    public class DeviceInfoDto { public string DeviceId { get; set; } = ""; public string DisplayName { get; set; } = ""; public bool IsActive { get; set; } }
+    public class LimitItem { public Guid Id { get; set; } public Guid CenterId { get; set; } public string DeviceId { get; set; } = ""; public string LimitType { get; set; } = ""; public string PeriodType { get; set; } = ""; public double MaxValue { get; set; } public double AlertThresholdPercent { get; set; } public bool IsActive { get; set; } }
+    public class LimitForm { public Guid CenterId { get; set; } public string DeviceId { get; set; } = ""; public string LimitType { get; set; } = "Consumption"; public string PeriodType { get; set; } = "Monthly"; public double MaxValue { get; set; } public double AlertThresholdPercent { get; set; } = 80; public bool IsActive { get; set; } = true; }
 }
 
 <style>

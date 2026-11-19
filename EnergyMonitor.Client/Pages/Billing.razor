@@ -39,9 +39,44 @@
             @if (_billData is not null)
             {
                 <div class="inv-area">
+                    @if (_billData.Warnings is { Count: > 0 })
+                    {
+                        <div style="margin:8px 0;padding:10px 14px;border-radius:8px;background:#fff7e6;border:1px solid #ffd591;color:#8a5a00">
+                            @foreach (var w in _billData.Warnings) { <div>⚠️ @w</div> }
+                        </div>
+                    }
+                    @if (!_billData.AllDevicesCalibrated)
+                    {
+                        <div style="margin:8px 0;padding:10px 14px;border-radius:8px;background:#fff1f0;border:1px solid #ffa39e;color:#a8071a;font-weight:600">
+                            ⛔ کالیبراسیون دستگاه‌های این صورت‌حساب تأیید نشده است. محاسبه فقط برای بررسی است و صدور صورت‌حساب تا تأیید کالیبراسیون مسدود می‌باشد.
+                        </div>
+                    }
+                    @if (!_billData.AllDevicesComplete)
+                    {
+                        <div style="margin:8px 0;padding:10px 14px;border-radius:8px;background:#fff1f0;border:1px solid #ffa39e;color:#a8071a">
+                            <div style="font-weight:700;margin-bottom:6px">
+                                ⛔ دادهٔ این دوره برای همهٔ دستگاه‌ها کامل نیست؛ صدور صورت‌حساب قطعی مسدود است.
+                            </div>
+                            <div style="font-size:12px;font-weight:400">
+                                شرط صدور: پوشش دادهٔ ساعتی حداقل ۹۵٪ و بزرگ‌ترین شکاف حداکثر ۲ ساعت.
+                            </div>
+                            @foreach (var q in _billData.DataQuality.Where(x => !x.IsComplete))
+                            {
+                                <div style="font-size:12px;margin-top:6px">
+                                    <b>@q.DeviceId</b> — پوشش @P(q.CoveragePercent, "N1")٪،
+                                    بزرگ‌ترین شکاف @P(q.MaxGapHours, "N2") ساعت،
+                                    @P(q.MissingHours) ساعت بدون داده
+                                    @if (q.Issues.Count > 0)
+                                    {
+                                        <span>· @string.Join("؛ ", q.Issues)</span>
+                                    }
+                                </div>
+                            }
+                        </div>
+                    }
                     <div class="inv-toolbar">
                         <button class="bll-btn bll-btn-outline" @onclick="() => PrintInvoice()">📥 PDF</button>
-                        @if (!_saveInvoice) { <button class="bll-btn bll-btn-green" @onclick="SaveInvoice" disabled="@_savingInvoice">@(_savingInvoice ? "..." : "💾 ذخیره")</button> }
+                        @if (!_saveInvoice) { <button class="bll-btn bll-btn-green" @onclick="SaveInvoice" disabled="@(_savingInvoice || !_billData.AllDevicesCalibrated || !_billData.AllDevicesComplete)">@(_savingInvoice ? "..." : "💾 ذخیره")</button> }
                         @if (_billData?.EditableItems is not null && _billData.EditableItems.Count > 0)
                         {
                             <button class="bll-btn bll-btn-amber" @onclick="ToggleOverrideMode">✏️ @(_showOverrideEditor ? "بستن ویرایش" : "ویرایش مقادیر")</button>
@@ -724,6 +759,7 @@
     private string _billResult = "";
     private BillingResultDto? _billData;
     private bool _saveInvoice;
+    private Guid _pendingInvoiceKey;
     private List<InvoiceItem> _invoices = new();
     private TariffItem? _deleteTarget;
     private string _lastCalcFrom = "", _lastCalcTo = "";
@@ -800,8 +836,7 @@
     private int GetCurrentPersianYear()
     {
         var pc = new System.Globalization.PersianCalendar();
-        var iranTz = TimeZoneInfo.FindSystemTimeZoneById("Asia/Tehran");
-        var iranNow = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, iranTz);
+        var iranNow = DateTime.UtcNow.AddHours(3).AddMinutes(30);
         return pc.GetYear(iranNow);
     }
 
@@ -810,8 +845,7 @@
         if (firstRender)
         {
             var pc = new System.Globalization.PersianCalendar();
-            var iranTz = TimeZoneInfo.FindSystemTimeZoneById("Asia/Tehran");
-            var iranNow = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, iranTz);
+            var iranNow = DateTime.UtcNow.AddHours(3).AddMinutes(30);
             _billTo = $"{pc.GetYear(iranNow):D4}/{pc.GetMonth(iranNow):D2}/{pc.GetDayOfMonth(iranNow):D2}";
             var from = iranNow.AddDays(-30);
             _billFrom = $"{pc.GetYear(from):D4}/{pc.GetMonth(from):D2}/{pc.GetDayOfMonth(from):D2}";
@@ -961,7 +995,7 @@
         {
             var req = new BillingCalculationRequest { CenterId = _selectedCenterId, DeviceId = string.IsNullOrEmpty(_selectedDeviceId) ? null : _selectedDeviceId, FromDate = from, ToDate = to, TariffId = _selectedTariffId == Guid.Empty ? null : _selectedTariffId };
             var res = await Http.PostAsJsonAsync("/api/v2/billing/calculate", req);
-            if (res.IsSuccessStatusCode) { _billData = await res.Content.ReadFromJsonAsync<BillingResultDto>(); _saveInvoice = false; _lastCalcFrom = from; _lastCalcTo = to; }
+            if (res.IsSuccessStatusCode) { _billData = await res.Content.ReadFromJsonAsync<BillingResultDto>(); _saveInvoice = false; _lastCalcFrom = from; _lastCalcTo = to; _pendingInvoiceKey = Guid.NewGuid(); _showOverrideEditor = false; }
             else { var err = await res.Content.ReadAsStringAsync(); _billResult = $"خطا: {err}"; }
         }
         catch (Exception ex) { _billResult = $"خطا در محاسبه: {ex.Message}"; }
@@ -970,8 +1004,62 @@
 
     private async Task SaveInvoice()
     {
-        if (_billData is null) return; _savingInvoice = true;
-        try { var res = await Http.PostAsJsonAsync("/api/v2/billing/save-invoice", _billData); if (res.IsSuccessStatusCode) { _billResult = "صورتحساب ذخیره شد"; _saveInvoice = true; await Load(); } else { var err = await res.Content.ReadAsStringAsync(); _billResult = $"خطا: {err}"; } }
+        if (_billData is null) return;
+        if (!_billData.AllDevicesCalibrated)
+        {
+            _billResult = "صدور صورت‌حساب ممکن نیست: کالیبراسیون دستگاه‌ها تأیید نشده است";
+            return;
+        }
+        if (!_billData.AllDevicesComplete)
+        {
+            _billResult = "صدور صورت‌حساب ممکن نیست: دادهٔ این دوره کامل نیست";
+            return;
+        }
+        _savingInvoice = true;
+        try
+        {
+            // Post a real SaveInvoiceRequest. Previously the whole BillingResultDto was
+            // posted, so the server silently ignored the overrides (they are edited into
+            // EditableItems) and the device scope. The idempotency key is stable for this
+            // calculation, so a double click / retry can never create two invoices.
+            if (_pendingInvoiceKey == Guid.Empty) _pendingInvoiceKey = Guid.NewGuid();
+
+            var overrides = (_billData.EditableItems ?? new List<BillingResultItem>())
+                .Where(i => i.OverrideValue.HasValue)
+                .Select(i => new
+                {
+                    FieldName = i.FieldName,
+                    Label = i.Label,
+                    OverrideValue = i.OverrideValue,
+                    OverrideReason = i.OverrideReason
+                })
+                .ToList();
+
+            var req = new
+            {
+                CenterId = _billData.CenterId,
+                DeviceId = string.IsNullOrWhiteSpace(_billData.DeviceId) ? null : _billData.DeviceId,
+                TariffId = _billData.TariffId,
+                FromDate = _billData.FromDate,
+                ToDate = _billData.ToDate,
+                IdempotencyKey = _pendingInvoiceKey,
+                Overrides = overrides
+            };
+
+            var res = await Http.PostAsJsonAsync("/api/v2/billing/save-invoice", req);
+            if (res.IsSuccessStatusCode)
+            {
+                _billResult = "صورتحساب ذخیره شد";
+                _saveInvoice = true;
+                _pendingInvoiceKey = Guid.Empty;
+                await Load();
+            }
+            else
+            {
+                var err = await res.Content.ReadAsStringAsync();
+                _billResult = $"خطا: {err}";
+            }
+        }
         catch (Exception ex) { _billResult = $"خطا در ذخیره: {ex.Message}"; }
         _savingInvoice = false;
     }

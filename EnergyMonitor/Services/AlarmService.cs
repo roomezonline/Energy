@@ -1,3 +1,4 @@
+using EnergyMonitor.Application.Energy;
 using EnergyMonitor.Controllers;
 using EnergyMonitor.Data;
 using Microsoft.EntityFrameworkCore;
@@ -22,7 +23,16 @@ public class AlarmService
         var now = DateTime.UtcNow;
 
         var activeAlarms = await db.AlarmLogs
-            .Where(a => a.CenterId == centerId && !a.IsResolved)
+            .Where(a => a.CenterId == centerId && !a.IsResolved
+                        // Only this device's alarms may be judged by this device's data.
+                        // Resolving a center-wide set would let device A's healthy publish
+                        // close device B's over-voltage alarm (a false "resolved"), and the
+                        // dedupe below would let B's open alarm suppress A's real one.
+                        && a.DeviceId == deviceId
+                        // Liveness ("قطع ارسال داده") is owned by DeviceSilenceMonitor: resolving
+                        // it here, on the next publish of any device of this center, would erase
+                        // the only signal that a meter has stopped producing data.
+                        && a.Title != DeviceSilencePolicy.AlarmTitle)
             .ToListAsync();
 
         var triggered = EvaluateConditions(cfg, data, phaseCount);
