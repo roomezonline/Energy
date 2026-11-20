@@ -196,8 +196,11 @@ GET  /api/v2/admin/energy/anchors/export            # متن مهرشده برا
 > کسی که سرور را در اختیار بگیرد کلید را هم دارد و می‌تواند مهر جعلی بسازد. تضمین واقعی
 > فقط وقتی برقرار است که کلید از دیتابیس جدا باشد (متغیر محیطی تزریق‌شده توسط میزبان،
 > گاوصندوق کلید) و خروجی مهرشده **بیرون از این سرور** بایگانی شود. اگر
-> `Integrity:AnchorSigningKey` تنظیم نشده باشد، برنامه با کلید عمومی توسعه امضا می‌کند و
-> خودش هم در `/integrity` و لاگ هشدار می‌دهد که این «مهر واقعی» نیست.
+> `Integrity:AnchorSigningKey` تنظیم نشده باشد، برنامه در حالت **Development** با کلید
+> عمومی توسعه امضا می‌کند و خودش هم در `/integrity` و لاگ هشدار می‌دهد که این «مهر واقعی»
+> نیست. در محیط غیرDevelopment (Production) سرور **بالا نمی‌آید**: `AnchorKeyPolicy` کلید
+> خالی یا کوتاه‌تر از ۳۲ کاراکتر را رد می‌کند، چون مهری که با کلید عمومیِ داخل سورس امضا
+> شده باشد بدتر از مُهر نداشتن است — شبیه شاهد معتبر است ولی هر کسی می‌تواند بسازد.
 
 پیکربندی (کلید در `appsettings.json` عمداً خالی است؛ آن را در محیط تولید با متغیر
 محیطی تنظیم کنید تا در فایل/دیتابیس نباشد):
@@ -562,7 +565,7 @@ Authorization: Bearer <SuperAdmin token>
 
 ### ۵.۷) اعتبارسنجی و تست
 
-- `dotnet test EnergyMonitor.sln` → ۱۹۰ تست (شامل دروازهٔ شواهد کالیبراسیون، سیاست اعتبار
+- `dotnet test EnergyMonitor.sln` → ۱۹۹ تست (شامل دروازهٔ شواهد کالیبراسیون، سیاست اعتبار
   کالیبراسیون، دروازهٔ کامل‌بودن دوره، دروازهٔ هم‌خوانی شمارنده/مصرف، زنجیرهٔ هش/تشخیص
   دستکاری، مُهر بیرونی/امضای Anchor، سیاست مهر مجدد اجباری، دروازهٔ اصالت دادهٔ خام در
   صورت‌حساب، سیاست پایش سکوت دستگاه، مالکیت هشدار سکوت، انتساب هشدارهای الکتریکی به
@@ -643,6 +646,18 @@ Authorization: Bearer <SuperAdmin token>
   - اجرای دوباره → ردیف دوم دفتر با `previousEntryHash` برابر `entryHash` ردیف اول.
   - اجرا با کلید اشتباه → `FAILED: anchor signature mismatch`، کد خروج ۱، بدون نوشتن فایل.
   - سپس دادهٔ تست پاک شد.
+- تست دستی رابط هرس در مرورگر (همان دستگاه آزمایشی، سرور با `Retention__AllowPrune=true`):
+  - پیش‌نمایش: «هرس مجاز است»، مرز حذف به وقت ایران، ۳ ردیف، و دکمهٔ حذف تا وارد کردن عدد
+    `۳` + دلیل + تیک مسئولیت غیرفعال ماند.
+  - حذف از UI → پیام موفقیت، گزارش صحت خودکار تازه شد و نشان `🗄️ هرس‌شدهٔ مهرشده` و
+    «۳ ردیف قدیمی حذف شده» را نشان داد؛ پیش‌نمایش تازه هم «هیچ ردیفی … وجود ندارد» شد.
+  - سپس دادهٔ تست پاک شد و شمارنده‌ها صفر شدند.
+- تست دستی fail-closed کلید امضا:
+  - `ASPNETCORE_ENVIRONMENT=Production` بدون `Integrity__AnchorSigningKey` → سرور بالا
+    نیامد و `InvalidOperationException` با متن «کلید تنظیم نشده … کلید عمومی توسعه … شاهد
+    نیست» داد (خروجی غیرصفر).
+  - همان محیط با کلید ۳۴ کاراکتری → سرور عادی بالا آمد (`Now listening on …`).
+  - در `Development` فقط هشدار لاگ می‌شود تا توسعه/تست محلی ممکن بماند.
 
 ### ۵.۸) هرس تاریخچهٔ خام با مهر ریشه (Retention)
 
@@ -680,6 +695,10 @@ Authorization: Bearer <SuperAdmin token>
   `CreateExecutionStrategy()` و یک تراکنش است، چون `DbContext` با `EnableRetryOnFailure`
   پیکربندی شده و تراکنش دستی بدون execution strategy خطا می‌دهد؛ همچنین یک خطای گذرا نباید
   ردیف‌ها را بدون ریشهٔ امضاشده حذف‌شده رها کند.
+- **در رابط کاربری:** بخش «هرس تاریخچهٔ خام» در `/integrity` فقط پیش‌نمایش را نشان می‌دهد و
+  تا وقتی مقدار `confirm` دقیقاً برابر تعداد پیش‌نمایش، دلیل مکتوب و تیک «برگشت‌ناپذیر است»
+  هر سه حاضر نباشند، دکمهٔ «حذف قطعی» فعال نمی‌شود. خطای سرور (۴۰۰) عیناً به اپراتور نشان
+  داده می‌شود و بعد از موفقیت، گزارش صحت و پیش‌نمایش به‌صورت خودکار تازه می‌شوند.
 - **محدودیت صادقانه:** «دورهٔ نگهداشت» فقط زمانی است، چون `InvoiceRecords` تاریخ‌های شمسی
   متنی دارد و بازهٔ UTC قابل اتکا ندارد. محافظِ واقعی، کف ۳۰/۴۰۰ روز است، نه وابستگی به
   فاکتورها. علاوه بر این، هرس فقط با کلیدی معنا دارد که بیرون از دیتابیس نگه داشته شود.
@@ -699,13 +718,26 @@ Authorization: Bearer <SuperAdmin token>
 
 ### ۵.۱۰) یکپارچه‌سازی پیوسته (CI)
 
-- `.github/workflows/ci.yml`: build کل solution + ۱۹۰ تست واحد روی Ubuntu/dotnet 8.
+- `.github/workflows/ci.yml`: build کل solution + ۱۹۹ تست واحد روی Ubuntu/dotnet 8.
 - تست‌ها به دیتابیس نیاز ندارند (EF InMemory).
 - یک job اختیاری (`workflow_dispatch` با ورودی `run_sql_tests=true`) با سرویس SQL Server
   2022 اجرا می‌شود و `RetentionSqlTests` را با `ENERGYCAL_TEST_SQL` فعال می‌کند: یک دیتابیس
   موقت با نام یکتا می‌سازد، مسیر واقعی `ExecuteDelete` + تراکنش + retry را می‌آزماید و در
   `finally` آن را drop می‌کند. این تست عمداً در اجرای پیش‌فرض نیست تا `dotnet test` محلی
   بدون SQL کار کند.
+- **اعتبارسنجی واقعی این مسیر (بدون CI):** همان تست روی یک SQL Server 2022 محلی با
+  `ENERGYCAL_TEST_SQL="Server=localhost;Integrated Security=True;TrustServerCertificate=True"`
+  اجرا شد و **۱ از ۱ پاس شد**؛ دیتابیس موقت هم drop شد (`EnergyCalTest_%` = ۰). چون این
+  تست قبلاً هیچ‌وقت روی SQL واقعی اجرا نشده بود، دو ایراد واقعی را آشکار کرد:
+  - `ModelConsistencyTests` نشان داد `ConsumerTypes.Code` در مدل EF بدون طول بود
+    (nvarchar(450)) در حالی که کلید خارجی `ConsumerTypeYearlyConfigs.ConsumerTypeCode`
+    برابر nvarchar(20) است؛ `EnsureCreated` روی دیتابیس تازه با خطای «not the same length or
+    scale» شکست می‌خورد. طول ۲۰ در مدل صریح شد. این مهم است چون خود برنامه هم در
+    `Program.cs` روی دیتابیس تازه `EnsureCreated` را صدا می‌زند.
+  - تست اولیه از `Domain.Entities` برای مرکز/شهر/استان استفاده می‌کرد که در مدل
+    `AppDbContext` نگاشت نشده‌اند؛ به نوع‌های `EnergyMonitor.Data` اصلاح شد.
+- برای همین، دو تست جدید بدون دیتابیس اضافه شد: `ModelConsistencyTests` (هم‌خوانی طول کلید
+  اصلی/خارجی و درستی رابطه) و `AnchorKeyPolicyTests` (رد کلید خالی/کوتاه).
 
 ## ۶) فایل‌های کلیدی
 
@@ -722,6 +754,8 @@ Authorization: Bearer <SuperAdmin token>
 - `EnergyMonitor.Application/Energy/RetentionRootEngine.cs` — مانیفست امضاشدهٔ مرز هرس (`retention-v1`)
 - `EnergyMonitor.Application/Energy/SnapshotRetentionPolicy.cs` — تصمیم خالص «آیا/کجا هرس مجاز است»
 - `EnergyMonitor.Application/Energy/ArchiveManifestEngine.cs` — مهر کل فایل بایگانی (`archive-v1`)
+- `EnergyMonitor.Application/Energy/AnchorKeyPolicy.cs` — رد کلید امضای خالی/کوتاه (fail-closed در Production)
+- `EnergyMonitor.Client/Pages/Integrity.razor` — صفحهٔ صحت/مهر/هرس با پیش‌نمایش و تأیید عددی
 - `EnergyMonitor/Data/EnergySnapshotRetentionRoot.cs` — ریشهٔ نگهداشت append-only (مرز تاریخچهٔ هرس‌شده)
 - `EnergyMonitor/Services/SnapshotRetentionService.cs` — preview و حذف محافظت‌شدهٔ ردیف‌های قدیمی
 - `scripts/archive-seals.ps1` — گرفتن، بررسی مستقل و بایگانی مهرها + دفتر زنجیره‌ای

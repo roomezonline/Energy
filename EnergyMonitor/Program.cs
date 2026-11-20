@@ -1,4 +1,5 @@
 ﻿using System.Text;
+using EnergyMonitor.Application.Energy;
 using EnergyMonitor.Application.Interfaces;
 using EnergyMonitor.Application.Services;
 using EnergyMonitor.Data;
@@ -153,6 +154,17 @@ builder.Services.AddCors(opts => opts.AddPolicy("All",
     p => p.AllowAnyOrigin().AllowAnyMethod().AllowAnyHeader()));
 
 var app = builder.Build();
+
+// Fail closed outside Development: "signed" data whose key is the public development key is
+// worse than unsigned data, because it looks trustworthy. See AnchorKeyPolicy.
+var anchorKeyProblem = AnchorKeyPolicy.Validate(builder.Configuration["Integrity:AnchorSigningKey"]);
+if (anchorKeyProblem is not null)
+{
+    if (app.Environment.IsDevelopment())
+        app.Logger.LogWarning("Integrity: {Problem}", anchorKeyProblem);
+    else
+        throw new InvalidOperationException(anchorKeyProblem);
+}
 
 // Exception handling middleware
 app.UseMiddleware<ExceptionHandlingMiddleware>();

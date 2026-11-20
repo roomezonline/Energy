@@ -5,11 +5,6 @@ using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
-using City = EnergyMonitor.Domain.Entities.City;
-using Center = EnergyMonitor.Domain.Entities.Center;
-using EnergySnapshot = EnergyMonitor.Data.EnergySnapshot;
-using Province = EnergyMonitor.Domain.Entities.Province;
-using Region = EnergyMonitor.Domain.Entities.Region;
 
 namespace EnergyMonitor.Tests;
 

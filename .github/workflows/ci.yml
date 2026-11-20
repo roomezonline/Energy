@@ -32,7 +32,7 @@ jobs:
       - name: Build
         run: dotnet build EnergyMonitor.sln -c Release --no-restore
 
-      # The suite is database-free: EF InMemory only. 190 tests, ~1 s.
+      # The suite is database-free: EF InMemory only. 199 tests, ~1 s.
       - name: Test
         run: dotnet test EnergyMonitor.Tests/EnergyMonitor.Tests.csproj -c Release --no-build --logger "console;verbosity=normal"
 

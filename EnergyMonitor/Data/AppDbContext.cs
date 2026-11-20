@@ -182,6 +182,10 @@ public class AppDbContext : DbContext
         model.Entity<ConsumerType>(e =>
         {
             e.HasKey(x => x.Code);
+            // Must match the dependent FK column (nvarchar(20)) and the DDL in Program.cs.
+            // Without this, EF makes the principal key nvarchar(450) and a clean-database
+            // EnsureCreated fails on the foreign key ("not the same length or scale").
+            e.Property(x => x.Code).HasMaxLength(20).IsRequired();
             e.Property(x => x.Name).HasMaxLength(200).IsRequired();
             e.Property(x => x.Category).HasConversion<string>().HasMaxLength(20);
             e.Property(x => x.BillingModel).HasConversion<string>().HasMaxLength(20);
