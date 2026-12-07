@@ -166,7 +166,9 @@ public:
         }
     }
 
-    // Wake from standby (called when DISPLAY_WAKE_PIN goes HIGH)
+    // Wake from standby (called when DISPLAY_WAKE_PIN goes HIGH, or when the web UI is
+    // opened/refreshed). Display-only: Wi-Fi, the HTTP server and publishing are never
+    // touched by standby, so waking just repaints the slides at normal contrast.
     void wake() {
         if (!_ok || _mode != STANDBY) return;
         _mode = NORMAL;
@@ -175,6 +177,10 @@ public:
         _setContrast(NORMAL_CONTRAST);
         LOGD("[OLED] Woke from standby");
     }
+
+    /// True while the face is sleeping. Used only for diagnostics; standby never gates
+    /// networking or publishing.
+    bool isStandby() const { return _mode == STANDBY; }
 
     void showOtaStart(const String& newVersion) {
         if (!_ok) return;
@@ -589,7 +595,11 @@ private:
         }
 
         char buf[12];
-        if (isTemp || (connected && val >= 0)) {
+        if (idx == 6 && val < -50) {
+            // NTC disconnected or outside the divider range: a dash is honest, while
+            // "-127.0" would look like a measurement.
+            strcpy(buf, "--");
+        } else if (isTemp || (connected && val >= 0)) {
             dtostrf(val, 1, dec, buf);
         } else {
             strcpy(buf, "disconnect");
@@ -654,6 +664,9 @@ private:
     //  Standby — animated face (eyes + eyebrows + mouth)
     // ============================================================
     void _enterStandby() {
+        // Display-only. Do not disconnect Wi-Fi, stop the HTTP server, or pause
+        // publishing here: the meter must stay reachable and keep reporting while the
+        // face sleeps. Only the OLED mode/contrast changes.
         _mode = STANDBY;
         randomSeed(esp_random());
         _eyeBegin();

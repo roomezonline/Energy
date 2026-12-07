@@ -1,4 +1,4 @@
-﻿@page "/billing/tariffs"
+@page "/billing/tariffs"
 @page "/billing"
 @page "/billing/consumer-types"
 @page "/billing/yearly-rates"
@@ -7,9 +7,11 @@
 @using EnergyMonitor.Shared
 @using EnergyMonitor.Client.Services
 @using System.Net.Http.Json
+@using EnergyMonitor.Domain.Security
 @inject HttpClient Http
 @inject AuthService Auth
 @inject IJSRuntime JSRuntime
+@inject NavigationManager Nav
 
 <div class="bll-wrap">
     @* Tabs *@
@@ -19,6 +21,7 @@
         <button class="bll-tab @(_activeTab == "consumerTypes" ? "bll-tab--on" : "")" @onclick="ShowConsumerTypes">🏭 انواع مصرف‌کننده</button>
         <button class="bll-tab @(_activeTab == "billingModels" ? "bll-tab--on" : "")" @onclick="ShowBillingModels">📐 مدل محاسبه</button>
         <button class="bll-tab @(_activeTab == "yearlyRates" ? "bll-tab--on" : "")" @onclick="ShowYearlyRates">📅 نرخ پایه سالانه</button>
+        <button class="bll-tab @(_activeTab == "residentialBands" ? "bll-tab--on" : "")" @onclick="ShowResidentialBands">🏠 جدول تعرفه خانگی</button>
         <button class="bll-tab bll-tab--help" @onclick="() => _showHelp = true">❓</button>
     </div>
 
@@ -47,8 +50,24 @@
                     }
                     @if (!_billData.AllDevicesCalibrated)
                     {
-                        <div style="margin:8px 0;padding:10px 14px;border-radius:8px;background:#fff1f0;border:1px solid #ffa39e;color:#a8071a;font-weight:600">
-                            ⛔ کالیبراسیون دستگاه‌های این صورت‌حساب تأیید نشده است. محاسبه فقط برای بررسی است و صدور صورت‌حساب تا تأیید کالیبراسیون مسدود می‌باشد.
+                        <div style="margin:8px 0;padding:10px 14px;border-radius:8px;background:#fff7e6;border:1px solid #ffd591;color:#8a5a00">
+                            <div style="font-weight:700;margin-bottom:6px">
+                                ℹ️ بعضی دستگاه‌های این صورت‌حساب گواهی کنتور مرجع ندارند.
+                            </div>
+                            <div style="font-size:12px;line-height:1.8">
+                                اعداد از <b>ضریب کالیبراسیون دستی خود دستگاه</b> می‌آیند و معتبرند؛ گواهی مرجع فقط یک مهر
+                                مستندسازی است و شرط صدور نیست. برای ادامه، پذیرش زیر را فعال کنید. این تصمیم ثبت می‌شود.
+                            </div>
+                            <label style="display:flex;align-items:flex-start;gap:8px;margin-top:8px;font-size:12px;font-weight:700;cursor:pointer">
+                                <input type="checkbox" style="margin-top:3px" @bind="_acknowledgeUncalibrated" />
+                                <span>می‌پذیرم و مسئولیت صدور با ضریب دستی را قبول می‌کنم</span>
+                            </label>
+                            @if (_billData.UncalibratedDeviceIds is { Count: > 0 })
+                            {
+                                <div style="font-size:11px;margin-top:6px;opacity:.85">
+                                    دستگاه‌ها: @string.Join("، ", _billData.UncalibratedDeviceIds)
+                                </div>
+                            }
                         </div>
                     }
                     @if (!_billData.AllDevicesComplete)
@@ -76,7 +95,7 @@
                     }
                     <div class="inv-toolbar">
                         <button class="bll-btn bll-btn-outline" @onclick="() => PrintInvoice()">📥 PDF</button>
-                        @if (!_saveInvoice) { <button class="bll-btn bll-btn-green" @onclick="SaveInvoice" disabled="@(_savingInvoice || !_billData.AllDevicesCalibrated || !_billData.AllDevicesComplete)">@(_savingInvoice ? "..." : "💾 ذخیره")</button> }
+                        @if (!_saveInvoice) { <button class="bll-btn bll-btn-green" @onclick="SaveInvoice" disabled="@(_savingInvoice || (!_billData.AllDevicesCalibrated && !_acknowledgeUncalibrated) || !_billData.AllDevicesComplete)">@(_savingInvoice ? "..." : "💾 ذخیره")</button> }
                         @if (_billData?.EditableItems is not null && _billData.EditableItems.Count > 0)
                         {
                             <button class="bll-btn bll-btn-amber" @onclick="ToggleOverrideMode">✏️ @(_showOverrideEditor ? "بستن ویرایش" : "ویرایش مقادیر")</button>
@@ -153,6 +172,15 @@
                                     {
                                         <div class="inv-tariff-rates"><div class="inv-rate">نرخ تأمین برق <strong>@P(_billData.SupplyCostPerKwh, "N0")</strong> ریال/kWh</div></div>
                                     }
+                                    @if (_billData.IsResidential)
+                                    {
+                                        <div class="inv-tariff-rates inv-res-sum">
+                                            <div class="inv-rate">منطقه <strong>@ResidentialRegionLabel(_billData.ResidentialRegionCode)</strong></div>
+                                            @if (_billData.MonthlyAverageKWh.HasValue) { <div class="inv-rate">میانگین مصرف ماهانه <strong>@P(_billData.MonthlyAverageKWh, "N0")</strong> kWh</div> }
+                                            @if (_billData.ConsumptionPatternKWh.HasValue) { <div class="inv-rate">الگوی مصرف <strong>@P(_billData.ConsumptionPatternKWh, "N0")</strong> kWh</div> }
+                                            <div class="inv-rate">وضعیت <strong class="@(_billData.IsOverPattern ? "inv-over" : "inv-within")">@(_billData.IsOverPattern ? "پرمصرف (خارج از الگو)" : "در الگو")</strong></div>
+                                        </div>
+                                    }
                                     @if (_billData.TouOffPeakMultiplier.HasValue)
                                     {
                                         <div class="inv-tou">ضرایب TOU: کم‌باری <strong>@P(_billData.TouOffPeakMultiplier, "F1")</strong> | میان‌باری <strong>@P(_billData.TouMidPeakMultiplier, "F1")</strong> | اوج‌باری <strong>@P(_billData.TouPeakMultiplier, "F1")</strong></div>
@@ -190,7 +218,28 @@
                                             <tr><td>@(rIdx++)</td><td>هزینه فاز C</td><td>@P(_billData.PhaseC.Total, "N3") kWh</td><td>@P(_billData.PhaseCCost, "N0")</td></tr>
                                             <tr class="inv-sep"><td colspan="4"></td></tr>
                                         }
-                                        @if (_billData.HasTieredRates)
+                                        @if (_billData.IsResidential && _billData.ResidentialBands.Count > 0)
+                                        {
+                                            @foreach (var band in _billData.ResidentialBands)
+                                            {
+                                                if (band.ShowGroupHeader)
+                                                {
+                                                    <tr class="inv-sep"><td colspan="4"></td></tr>
+                                                    <tr class="inv-band-hdr"><td colspan="4">@band.GroupLabel</td></tr>
+                                                }
+                                                <tr>
+                                                    <td>@(rIdx++)</td>
+                                                    <td>
+                                                        @if (band.BandToKWh > 0) { <text>پله @P(band.BandFromKWh, "N0") تا @P(band.BandToKWh, "N0") kWh</text> }
+                                                        else { <text>پله @P(band.BandFromKWh, "N0") kWh به بالا</text> }
+                                                        <span class="inv-band-coef">(ضریب @P(band.Coefficient, "F4")@(band.TariffFactor != 1m ? " × ضریب اعمال " + P(band.TariffFactor, "F2") : ""))</span>
+                                                    </td>
+                                                    <td>@P(band.RatePerKWh, "N0") ریال/kWh</td>
+                                                    <td>@P(band.Cost, "N0")</td>
+                                                </tr>
+                                            }
+                                        }
+                                        else if (_billData.HasTieredRates)
                                         {
                                             if (_billData.Tier1KWh > 0 || _billData.Tier1Cost > 0) { <tr><td>@(rIdx++)</td><td>پله اول</td><td>@P(_billData.Tier1Rate, "N0") ریال/kWh</td><td>@P(_billData.Tier1Cost, "N0")</td></tr> }
                                             if (_billData.Tier2KWh > 0 || _billData.Tier2Cost > 0) { <tr><td>@(rIdx++)</td><td>پله دوم</td><td>@P(_billData.Tier2Rate, "N0") ریال/kWh</td><td>@P(_billData.Tier2Cost, "N0")</td></tr> }
@@ -411,6 +460,81 @@
             }
         </div>
     }
+    @if (_activeTab == "residentialBands")
+    {
+        <div class="bll-panel">
+            <div class="bll-bar" style="justify-content:space-between">
+                <span class="bll-bar-info">
+                    جدول رسمی تعرفه خانگی — سال
+                    <select class="bll-fi" style="display:inline-block;width:auto;margin:0 6px" @bind="_rbYear" @bind:after="LoadResidentialBands">
+                        @for (var y = 1403; y <= 1407; y++) { <option value="@y">@y</option> }
+                    </select>
+                    <span style="font-size:11px;color:#94a3b8">نرخ نهایی = ضریب × هزینه تأمین برق (@P(RbSupplyCost, "N0") ریال/kWh) × ضریب اعمال</span>
+                </span>
+                <button class="bll-btn bll-btn-sm bll-btn-blue" @onclick="LoadResidentialBands">🔄 بازخوانی</button>
+            </div>
+
+            @if (_rbLoading)
+            {
+                <div class="bll-empty"><div class="bll-empty-i">⏳</div><div class="bll-empty-t">در حال بارگذاری...</div></div>
+            }
+            else if (_rbBands.Count == 0)
+            {
+                <div class="bll-empty">
+                    <div class="bll-empty-i">📋</div>
+                    <div class="bll-empty-t">جدولی برای سال @P(_rbYear) ثبت نشده</div>
+                    <div class="bll-empty-d">مرحله ۷ مهاجرت (residential-tariff-bands-1405) باید روی پایگاه داده اجرا شود.</div>
+                </div>
+            }
+            else
+            {
+                @foreach (var region in _rbBands.Select(b => b.RegionCode).Distinct())
+                {
+                    <div style="margin-top:18px">
+                        <div style="font-weight:800;color:#1e293b;margin-bottom:6px">منطقه: @ResidentialRegionLabel(region)</div>
+                        @foreach (var season in _rbBands.Where(b => b.RegionCode == region).Select(b => b.Season).Distinct())
+                        {
+                            @foreach (var scenario in _rbBands.Where(b => b.RegionCode == region && b.Season == season).Select(b => b.Scenario).Distinct())
+                            {
+                                var rows = _rbBands.Where(b => b.RegionCode == region && b.Season == season && b.Scenario == scenario).OrderBy(b => b.SortOrder).ToList();
+                                <div style="margin:10px 0">
+                                    <div style="font-size:12px;font-weight:700;color:#334155;margin-bottom:4px">
+                                        @(season == "Hot" ? "ماه گرم (خرداد تا شهریور)" : "ماه سرد") — @(scenario == "OverPattern" ? "پرمصرف (خارج از الگو)" : "در الگو")
+                                        @if (rows.Count > 0 && rows[0].PatternToKWh > 0) { <span> (الگو تا @P(rows[0].PatternToKWh, "N0") kWh)</span> }
+                                        else if (rows.Count > 0 && rows[0].PatternFromKWh > 0) { <span> (بازه @P(rows[0].PatternFromKWh, "N0") kWh به بالا)</span> }
+                                    </div>
+                                    <div class="inv-table-wr">
+                                        <table class="inv-table inv-table-sm" style="table-layout:auto">
+                                            <thead><tr><th>#</th><th>از (kWh)</th><th>تا (kWh)</th><th>ضریب</th><th>ضریب اعمال</th><th>نرخ نهایی (ریال/kWh)</th><th style="text-align:right">توضیح</th></tr></thead>
+                                            <tbody>
+                                                @foreach (var b in rows)
+                                                {
+                                                    <tr>
+                                                        <td>@P(b.SortOrder)</td>
+                                                        <td>@P(b.BandFromKWh, "N0")</td>
+                                                        <td>@(b.BandToKWh > 0 ? P(b.BandToKWh, "N0") : "∞")</td>
+                                                        <td>@P(b.Coefficient, "F4")</td>
+                                                        <td>@P(b.TariffFactor, "F2")</td>
+                                                        <td>@P(b.Coefficient * RbSupplyCost * b.TariffFactor, "N0")</td>
+                                                        <td style="font-size:11px;text-align:right">@b.Description</td>
+                                                    </tr>
+                                                }
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                </div>
+                            }
+                        }
+                    </div>
+                }
+                <div class="bll-card-meta" style="margin-top:12px;line-height:1.9">
+                    این جدول مستقیماً از پایگاه داده خوانده می‌شود. اگر ضریب یا ضریب اعمال را در جدول
+                    <b>ResidentialTariffBands</b> تغییر دهید، محاسبهٔ صورتحساب بدون تغییر کد عوض می‌شود.
+                    «پرمصرف» یعنی مصرف ماهانه از الگو بیشتر شده و کل ماه با جدول پرمصرف محاسبه می‌شود.
+                </div>
+            }
+        </div>
+    }
     @if (_activeTab == "billingModels")
     {
         <div class="bll-panel">
@@ -432,8 +556,8 @@
                     }
                     else
                     {
-                        <div class="bll-tbl-wr" style="margin-top:12px">
-                            <table class="bll-tbl">
+                        <div class="inv-table-wr" style="margin-top:12px">
+                            <table class="inv-table inv-table-sm" style="table-layout:auto">
                                 <thead><tr><th>ترتیب</th><th>از (kWh)</th><th>تا (kWh)</th><th>ضریب</th><th>نرخ (ریال/kWh)</th><th></th></tr></thead>
                                 <tbody>
                                     @foreach (var t in _bmTiers)
@@ -759,6 +883,10 @@
     private string _billResult = "";
     private BillingResultDto? _billData;
     private bool _saveInvoice;
+    // Explicit human acceptance of issuing an invoice from a meter whose calibration was
+    // never validated against a reference meter. Manual factors are the normal path; this
+    // flag only makes the decision visible and auditable instead of silent.
+    private bool _acknowledgeUncalibrated;
     private Guid _pendingInvoiceKey;
     private List<InvoiceItem> _invoices = new();
     private TariffItem? _deleteTarget;
@@ -799,6 +927,17 @@
         };
     }
 
+    // Official residential region codes → Persian labels. NORMAL is the default for
+    // centres that have no region set.
+    private static string ResidentialRegionLabel(string? code) => (code ?? "NORMAL").ToUpperInvariant() switch
+    {
+        "HOT1" => "گرمسیر ۱",
+        "HOT2" => "گرمسیر ۲",
+        "HOT3" => "گرمسیر ۳",
+        "HOT4" => "گرمسیر ۴",
+        _ => "عادی"
+    };
+
     private string GetBillingModelIcon()
     {
         return _consumerTypeForm.BillingModel switch
@@ -827,10 +966,41 @@
 
     private string GetBillingModelExample() => "";
 
+    /// <summary>Allows deep links like <c>/billing?tab=yearlyRates</c>.</summary>
+    [Microsoft.AspNetCore.Components.SupplyParameterFromQuery(Name = "tab")]
+    public string? TabQuery { get; set; }
+
+    /// <summary>
+    /// The tab is part of the URL, so a refresh, a bookmark or the browser back button
+    /// all land on the same form the user was editing. Legacy routes are honoured too.
+    /// </summary>
+    private void ApplyTabFromUrl()
+    {
+        var path = new Uri(Nav.Uri).AbsolutePath.TrimEnd('/').ToLowerInvariant();
+        var tab = path switch
+        {
+            "/billing/tariffs" => "tariffs",
+            "/billing/consumer-types" => "consumerTypes",
+            "/billing/yearly-rates" => "yearlyRates",
+            _ => TabQuery ?? "calc"
+        };
+
+        _activeTab = tab is "calc" or "tariffs" or "consumerTypes" or "yearlyRates" or "residentialBands" or "billingModels"
+            ? tab
+            : "calc";
+    }
+
+    protected override void OnParametersSet() => ApplyTabFromUrl();
+
     protected override async Task OnInitializedAsync()
     {
-        _authorized = Auth.IsInRole("Admin") || Auth.IsInRole("SuperAdmin");
-        if (_authorized) await Load();
+        ApplyTabFromUrl();
+        _authorized = Auth.HasPermission(PermissionCodes.BillingView);
+        if (_authorized)
+        {
+            await Load();
+            if (_activeTab == "residentialBands") await LoadResidentialBands();
+        }
     }
 
     private int GetCurrentPersianYear()
@@ -883,12 +1053,59 @@
         catch { _billResult = "خطا در بارگذاری دستگاه‌ها"; }
     }
 
-    private void SwitchTab(string tab) { _activeTab = tab; StateHasChanged(); }
+    private void SwitchTab(string tab)
+    {
+        _activeTab = tab;
+
+        // Keep the address bar in step so the form is shareable and survives a refresh.
+        var target = tab switch
+        {
+            "tariffs" => "/billing/tariffs",
+            "consumerTypes" => "/billing/consumer-types",
+            "yearlyRates" => "/billing/yearly-rates",
+            "residentialBands" => "/billing?tab=residentialBands",
+            "billingModels" => "/billing?tab=billingModels",
+            _ => "/billing"
+        };
+
+        if (!string.Equals(new Uri(Nav.Uri).PathAndQuery, target, StringComparison.OrdinalIgnoreCase))
+            Nav.NavigateTo(target, replace: true);
+
+        StateHasChanged();
+    }
     private void ShowCalc() { SwitchTab("calc"); }
     private void ShowTariffs() { SwitchTab("tariffs"); }
     private void ShowConsumerTypes() { SwitchTab("consumerTypes"); }
     private void ShowYearlyRates() { SwitchTab("yearlyRates"); }
+    private async Task ShowResidentialBands() { SwitchTab("residentialBands"); await LoadResidentialBands(); }
     private void ShowBillingModels() { SwitchTab("billingModels"); }
+
+    // Official residential tariff tables (read-only view of dbo.ResidentialTariffBands).
+    private List<ResidentialBandItem> _rbBands = new();
+    private int _rbYear = new System.Globalization.PersianCalendar().GetYear(DateTime.UtcNow.AddHours(3.5));
+    private bool _rbLoading;
+    private decimal RbSupplyCost =>
+        _yearlyRates.FirstOrDefault(y => y.Year == _rbYear)?.SupplyCostPerKwh
+        ?? _yearlyRates.FirstOrDefault()?.SupplyCostPerKwh
+        ?? 0m;
+
+    private async Task LoadResidentialBands()
+    {
+        _rbLoading = true;
+        try
+        {
+            _rbBands = await Http.GetFromJsonAsync<List<ResidentialBandItem>>($"/api/v2/consumer-types/residential-bands/{_rbYear}") ?? new();
+        }
+        catch (Exception ex)
+        {
+            _billResult = $"خطا در بارگذاری جدول تعرفه خانگی: {ex.Message}";
+            _rbBands = new();
+        }
+        finally
+        {
+            _rbLoading = false;
+        }
+    }
 
     // Billing Model (Tiered Rates) Management
     private string _bmConsumerTypeCode = "";
@@ -995,7 +1212,7 @@
         {
             var req = new BillingCalculationRequest { CenterId = _selectedCenterId, DeviceId = string.IsNullOrEmpty(_selectedDeviceId) ? null : _selectedDeviceId, FromDate = from, ToDate = to, TariffId = _selectedTariffId == Guid.Empty ? null : _selectedTariffId };
             var res = await Http.PostAsJsonAsync("/api/v2/billing/calculate", req);
-            if (res.IsSuccessStatusCode) { _billData = await res.Content.ReadFromJsonAsync<BillingResultDto>(); _saveInvoice = false; _lastCalcFrom = from; _lastCalcTo = to; _pendingInvoiceKey = Guid.NewGuid(); _showOverrideEditor = false; }
+            if (res.IsSuccessStatusCode) { _billData = await res.Content.ReadFromJsonAsync<BillingResultDto>(); _saveInvoice = false; _acknowledgeUncalibrated = false; _lastCalcFrom = from; _lastCalcTo = to; _pendingInvoiceKey = Guid.NewGuid(); _showOverrideEditor = false; }
             else { var err = await res.Content.ReadAsStringAsync(); _billResult = $"خطا: {err}"; }
         }
         catch (Exception ex) { _billResult = $"خطا در محاسبه: {ex.Message}"; }
@@ -1005,9 +1222,9 @@
     private async Task SaveInvoice()
     {
         if (_billData is null) return;
-        if (!_billData.AllDevicesCalibrated)
+        if (!_billData.AllDevicesCalibrated && !_acknowledgeUncalibrated)
         {
-            _billResult = "صدور صورت‌حساب ممکن نیست: کالیبراسیون دستگاه‌ها تأیید نشده است";
+            _billResult = "صدور صورت‌حساب ممکن نیست: ابتدا پذیرش کالیبراسیون دستی را تیک بزنید";
             return;
         }
         if (!_billData.AllDevicesComplete)
@@ -1043,7 +1260,8 @@
                 FromDate = _billData.FromDate,
                 ToDate = _billData.ToDate,
                 IdempotencyKey = _pendingInvoiceKey,
-                Overrides = overrides
+                Overrides = overrides,
+                AcknowledgeUncalibrated = _acknowledgeUncalibrated
             };
 
             var res = await Http.PostAsJsonAsync("/api/v2/billing/save-invoice", req);
@@ -1196,7 +1414,7 @@
     }
 
     public class ConsumerTypeItem { public string Code { get; set; } = ""; public string Name { get; set; } = ""; public string Category { get; set; } = ""; public string BillingModel { get; set; } = "TOU"; public decimal EcaCoefficient { get; set; } public int SortOrder { get; set; } public string? Description { get; set; } public bool HasTOU { get; set; } public bool HasTieredRates { get; set; } }
-    public class YearlyRateItem { public int Year { get; set; } public decimal BaseRatePerKwh { get; set; } public string? SourceDocument { get; set; } public string? Description { get; set; } }
+    public class YearlyRateItem { public int Year { get; set; } public decimal BaseRatePerKwh { get; set; } public decimal SupplyCostPerKwh { get; set; } public string? SourceDocument { get; set; } public string? Description { get; set; } }
     public class CenterRef { public Guid Id { get; set; } public string Name { get; set; } = ""; }
     public class DeviceRef { public string DeviceId { get; set; } = ""; public string Name { get; set; } = ""; }
 
@@ -1231,6 +1449,24 @@
     public class ConsumerTypeForm { public string Code { get; set; } = ""; public string Name { get; set; } = ""; public string Category { get; set; } = "Residential"; public string BillingModel { get; set; } = "TOU"; public decimal EcaCoefficient { get; set; } = 1; public int SortOrder { get; set; } public string? Description { get; set; } }
     public class YearlyRateForm { public int Year { get; set; } public decimal BaseRatePerKwh { get; set; } public string? SourceDocument { get; set; } public string? Description { get; set; } }
     public class TieredRateItem { public decimal TierFrom { get; set; } public decimal TierTo { get; set; } public decimal Coefficient { get; set; } public decimal RatePerKwh { get; set; } public int SortOrder { get; set; } }
+
+    public class ResidentialBandItem
+    {
+        public Guid Id { get; set; }
+        public int Year { get; set; }
+        public string RegionCode { get; set; } = "";
+        public string Season { get; set; } = "";
+        public string Scenario { get; set; } = "";
+        public decimal PatternFromKWh { get; set; }
+        public decimal PatternToKWh { get; set; }
+        public decimal BandFromKWh { get; set; }
+        public decimal BandToKWh { get; set; }
+        public decimal Coefficient { get; set; }
+        public decimal TariffFactor { get; set; }
+        public int SortOrder { get; set; }
+        public string? SourceDocument { get; set; }
+        public string? Description { get; set; }
+    }
     public class BillingCalculationRequest { public Guid CenterId { get; set; } public string? DeviceId { get; set; } public string FromDate { get; set; } = ""; public string ToDate { get; set; } = ""; public Guid? TariffId { get; set; } }
     public class InvoiceItem { public Guid Id { get; set; } public string FromDate { get; set; } = ""; public string ToDate { get; set; } = ""; public int Days { get; set; } public decimal TotalKWh { get; set; } public decimal EnergyCost { get; set; } public decimal ReactivePenalty { get; set; } public decimal GrandTotal { get; set; } public string Status { get; set; } = ""; public DateTime CreatedAt { get; set; } }
 }
@@ -1390,6 +1626,11 @@
 .inv-grand{font-weight:800;color:#1e293b}
 .inv-dot{display:inline-block;width:7px;height:7px;border-radius:50%;margin-left:4px}
 .inv-sep td{height:6px;background:#f8fafc}
+.inv-band-hdr td{background:#eef2ff;color:#3730a3;font-weight:700;font-size:11px;text-align:right;padding:6px 10px}
+.inv-band-coef{display:block;font-size:10px;color:#94a3b8;margin-top:2px}
+.inv-res-sum{margin-top:6px;padding-top:6px;border-top:1px dashed #e2e8f0}
+.inv-over{color:var(--red)}
+.inv-within{color:var(--green)}
 .inv-highlight td{background:#f0fdf4;font-weight:700;color:#166534}
 .inv-penalty td{color:var(--red);font-weight:600}
 .inv-discount td{color:var(--green);font-weight:600}

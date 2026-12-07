@@ -46,6 +46,40 @@ public class EnergySnapshotReader : IEnergySnapshotReader
             .ToList();
     }
 
+    public async IAsyncEnumerable<EnergySnapshotRowDto> StreamRangeAsync(
+        string deviceId, DateTime fromUtc, DateTime toUtc,
+        [EnumeratorCancellation] CancellationToken ct = default)
+    {
+        var query = _db.EnergyConsumptions
+            .AsNoTracking()
+            .Where(c => c.DeviceId == deviceId && c.Timestamp >= fromUtc && c.Timestamp < toUtc
+                        && c.DeltaA >= 0 && c.DeltaA <= EnergyDeltaEngine.MaxStoredRowKWh
+                        && c.DeltaB >= 0 && c.DeltaB <= EnergyDeltaEngine.MaxStoredRowKWh
+                        && c.DeltaC >= 0 && c.DeltaC <= EnergyDeltaEngine.MaxStoredRowKWh)
+            .OrderBy(c => c.Timestamp)
+            .Select(c => new EnergySnapshotRowDto
+            {
+                DeviceId = c.DeviceId,
+                Timestamp = c.Timestamp,
+                DeltaA = c.DeltaA,
+                DeltaB = c.DeltaB,
+                DeltaC = c.DeltaC,
+                PeakPowerA = c.PeakPowerA,
+                PeakPowerB = c.PeakPowerB,
+                PeakPowerC = c.PeakPowerC
+            });
+
+        DateTime? lastTimestamp = null;
+        await foreach (var row in query.AsAsyncEnumerable().WithCancellation(ct))
+        {
+            // ORDER BY Timestamp makes equal timestamps adjacent; a legacy retry pair describes
+            // one interval, so keeping one of them is what prevents a double bill.
+            if (lastTimestamp.HasValue && row.Timestamp == lastTimestamp.Value) continue;
+            lastTimestamp = row.Timestamp;
+            yield return row;
+        }
+    }
+
     public async Task<IReadOnlyList<SnapshotHourCount>> GetHourlySnapshotCountsAsync(
         string deviceId, DateTime fromUtc, DateTime toUtc, CancellationToken ct = default)
     {
@@ -63,6 +97,95 @@ public class EnergySnapshotReader : IEnergySnapshotReader
                 new DateTime(r.Year, r.Month, r.Day, r.Hour, 0, 0, DateTimeKind.Utc), r.Count))
             .OrderBy(r => r.HourUtc)
             .ToList();
+    }
+
+    public async Task<IReadOnlyList<RecoveredPeriod>> GetRecoveredPeriodsAsync(
+        string deviceId, DateTime fromUtc, DateTime toUtc, CancellationToken ct = default)
+    {
+        // Overlap, not containment: an outage that started before the billing window and
+        // ended inside it still covers the hours this period is missing.
+        var rows = await _db.EnergyBackfillEpisodes
+            .AsNoTracking()
+            .Where(e => e.DeviceId == deviceId && e.ToUtc > fromUtc && e.FromUtc < toUtc)
+            .Select(e => new { e.FromUtc, e.ToUtc, e.KWhA, e.KWhB, e.KWhC })
+            .ToListAsync(ct);
+
+        return rows
+            .Select(r => new RecoveredPeriod(r.FromUtc, r.ToUtc, r.KWhA + r.KWhB + r.KWhC))
+            .OrderBy(r => r.FromUtc)
+            .ToList();
+    }
+
+    public async Task<ConsumptionTotals> GetDedupedTotalsAsync(
+        IReadOnlyCollection<string> deviceIds, DateTime fromUtc, DateTime toUtc,
+        CancellationToken ct = default)
+    {
+        var totals = new ConsumptionTotals();
+        if (deviceIds.Count == 0) return totals;
+
+        // SUM over a derived table that first collapses equal timestamps. Written as SQL
+        // because EF cannot translate "SUM(MAX(x) GROUP BY t)" and materialising a month of
+        // 15-second rows (~172 800/device) just to add three numbers would be wasteful.
+        var ids = deviceIds.Distinct().ToList();
+        var values = new List<(string Name, object Value)>(ids.Count + 3);
+        var names = new List<string>(ids.Count);
+        for (var i = 0; i < ids.Count; i++)
+        {
+            var name = "@d" + i;
+            names.Add(name);
+            values.Add((name, ids[i]));
+        }
+        values.Add(("@from", fromUtc));
+        values.Add(("@to", toUtc));
+        values.Add(("@max", EnergyDeltaEngine.MaxStoredRowKWh));
+
+        var sql = $@"
+SELECT ISNULL(SUM(t.A), 0) AS A, ISNULL(SUM(t.B), 0) AS B, ISNULL(SUM(t.C), 0) AS C
+FROM (
+    SELECT [Timestamp], DeviceId,
+           MAX(DeltaA) AS A, MAX(DeltaB) AS B, MAX(DeltaC) AS C
+    FROM dbo.EnergyConsumptions
+    WHERE DeviceId IN ({string.Join(", ", names)})
+      AND [Timestamp] >= @from AND [Timestamp] < @to
+      AND DeltaA >= 0 AND DeltaA <= @max
+      AND DeltaB >= 0 AND DeltaB <= @max
+      AND DeltaC >= 0 AND DeltaC <= @max
+    GROUP BY [Timestamp], DeviceId
+) t;";
+
+        var conn = _db.Database.GetDbConnection();
+        var opened = false;
+        if (conn.State != System.Data.ConnectionState.Open)
+        {
+            await conn.OpenAsync(ct);
+            opened = true;
+        }
+
+        try
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = sql;
+            foreach (var (name, value) in values)
+            {
+                var p = cmd.CreateParameter();
+                p.ParameterName = name;
+                p.Value = value;
+                cmd.Parameters.Add(p);
+            }
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            if (await reader.ReadAsync(ct))
+            {
+                totals.A = reader.IsDBNull(0) ? 0 : Convert.ToDecimal(reader.GetValue(0));
+                totals.B = reader.IsDBNull(1) ? 0 : Convert.ToDecimal(reader.GetValue(1));
+                totals.C = reader.IsDBNull(2) ? 0 : Convert.ToDecimal(reader.GetValue(2));
+            }
+        }
+        finally
+        {
+            if (opened) await conn.CloseAsync();
+        }
+
+        return totals;
     }
 
     public async Task<IReadOnlyList<PowerSampleRowDto>> GetPowerSamplesAsync(string deviceId, DateTime fromUtc, DateTime toUtc, CancellationToken ct = default)

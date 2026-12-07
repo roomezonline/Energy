@@ -1,13 +1,18 @@
 ﻿using System.Text;
+using System.Threading.RateLimiting;
 using EnergyMonitor.Application.Energy;
 using EnergyMonitor.Application.Interfaces;
 using EnergyMonitor.Application.Services;
 using EnergyMonitor.Data;
+using EnergyMonitor.Logging;
+using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.AspNetCore.RateLimiting;
 using EnergyMonitor.Domain.Interfaces;
 using EnergyMonitor.Infrastructure.Repositories;
 using EnergyMonitor.Infrastructure.Security;
 using EnergyMonitor.Infrastructure.Services;
 using EnergyMonitor.Middleware;
+using EnergyMonitor.Security;
 using EnergyMonitor.Services;
 using OldDbContext = EnergyMonitor.Data.AppDbContext;
 using ICurrentUserService = EnergyMonitor.Services.ICurrentUserService;
@@ -23,14 +28,69 @@ using Microsoft.IdentityModel.Tokens;
 
 var builder = WebApplication.CreateBuilder(args);
 
+// Thread-pool warm-up.
+//
+// The default minimum worker count is the CPU count, and above that minimum the pool injects
+// at most one new thread roughly every 500 ms. That is fine for a panel and wrong for a fleet:
+// after a network blip several hundred meters reconnect inside the same second, and every one
+// of those requests needs a thread while it waits on TLS, auth and SQL. The pool then spends
+// tens of seconds ramping up, requests queue behind it, the device's own HTTP timeout fires and
+// the operator sees a "hung" server whose CPU is idle.
+//
+// Raising the *minimum* (the maximum is untouched, so the pool still throttles growth under
+// load) removes that ramp-up. 200 covers ~500-1000 meters publishing every 15 s; a bigger
+// deployment raises Runtime:MinWorkerThreads in configuration, without a rebuild.
+{
+    var minWorkers = Math.Clamp(builder.Configuration.GetValue("Runtime:MinWorkerThreads", 200), 8, 4000);
+    var minIo = Math.Clamp(builder.Configuration.GetValue("Runtime:MinIoThreads", 200), 8, 4000);
+    ThreadPool.GetMinThreads(out var currentWorkers, out var currentIo);
+    ThreadPool.SetMinThreads(Math.Max(currentWorkers, minWorkers), Math.Max(currentIo, minIo));
+}
+
 builder.Logging.ClearProviders();
 builder.Logging.AddConsole();
 builder.Logging.AddFilter("Microsoft.EntityFrameworkCore.Database.Command", LogLevel.Warning);
 builder.Logging.AddFilter("Microsoft.EntityFrameworkCore", LogLevel.Warning);
 builder.Logging.AddFilter("Microsoft.Hosting.Lifetime", LogLevel.Information);
 
+// Rolling file log. Console output is lost on a hosted IIS/public host, which made every
+// incident ("the meter stopped storing at 03:10") impossible to reconstruct.
+{
+    var logDirectory = builder.Configuration["Logging:Directory"];
+    if (string.IsNullOrWhiteSpace(logDirectory))
+        logDirectory = Path.Combine(builder.Environment.ContentRootPath, "Logs");
+    var retainDays = builder.Configuration.GetValue("Logging:RetainDays", 30);
+    // Only file-log in a real deployment: the test/DesignTime host has no ContentRoot.
+    if (!string.IsNullOrWhiteSpace(logDirectory))
+        builder.Logging.AddProvider(new FileLoggerProvider(logDirectory, retainDays));
+}
+
 var conn = builder.Configuration.GetConnectionString("DefaultConnection")
     ?? throw new InvalidOperationException("Connection string 'DefaultConnection' is required");
+
+// Pool sizing for a fleet, not a panel.
+//
+// The ADO.NET default is 100 connections. Every publish checks out a connection for its
+// reads/writes, and (when Ingestion:CrossInstanceLock is on) a second one for the
+// per-device SQL application lock; alarm evaluation takes a third short-lived context.
+// 100 is plenty for a handful of meters and far too few for a few hundred reconnecting at
+// once: the pool then queues requests, and the queue looks exactly like a hung server
+// (30 s "Timeout expired ... pool" errors) even though the database is healthy.
+//
+// 200 is a deliberate middle ground: enough headroom for a burst, still well below the
+// connection limit of a normal SQL Server instance. It is a configuration value, so a
+// larger deployment can raise it (and the server's max worker/connection settings) without
+// a rebuild. Values already present in the connection string always win.
+{
+    var csb = new Microsoft.Data.SqlClient.SqlConnectionStringBuilder(conn);
+    if (!csb.ContainsKey("Max Pool Size"))
+        csb.MaxPoolSize = Math.Clamp(builder.Configuration.GetValue("Database:MaxPoolSize", 200), 10, 1000);
+    if (!csb.ContainsKey("Min Pool Size"))
+        csb.MinPoolSize = Math.Clamp(builder.Configuration.GetValue("Database:MinPoolSize", 5), 0, 100);
+    if (!csb.ContainsKey("Connect Timeout"))
+        csb.ConnectTimeout = Math.Clamp(builder.Configuration.GetValue("Database:ConnectTimeoutSeconds", 15), 5, 120);
+    conn = csb.ConnectionString;
+}
 
 // Old DbContext (primary — migrations, controllers, services)
 //
@@ -60,7 +120,11 @@ builder.Services.AddDbContext<NewDbContext>(opts =>
 
 // Current user service
 builder.Services.AddHttpContextAccessor();
+builder.Services.AddScoped<IRolePermissionProvider, RolePermissionProvider>();
 builder.Services.AddScoped<ICurrentUserService, CurrentUserService>();
+builder.Services.AddScoped<ICenterAccess, CenterAccess>();
+builder.Services.AddScoped<FirmwareService>();
+builder.Services.AddHostedService<FirmwareUpdateMonitor>();
 
 // PDF report service
 QuestPDF.Settings.License = LicenseType.Community;
@@ -96,7 +160,19 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
             ClockSkew = TimeSpan.Zero
         };
     });
-builder.Services.AddAuthorization();
+builder.Services.AddAuthorization(options =>
+{
+    // One policy per permission code. Endpoints then read as
+    //   [Authorize(Policy = PermissionCodes.DeviceManage)]
+    // which is impossible to typo silently: an unknown policy name fails closed at startup.
+    foreach (var code in EnergyMonitor.Domain.Security.PermissionCatalog.AllCodes)
+    {
+        options.AddPolicy(code, policy => policy
+            .RequireAuthenticatedUser()
+            .AddRequirements(new PermissionRequirement(code)));
+    }
+});
+builder.Services.AddSingleton<Microsoft.AspNetCore.Authorization.IAuthorizationHandler, PermissionAuthorizationHandler>();
 
 // New DI — Repositories
 builder.Services.AddScoped<ICenterRepository, CenterRepository>();
@@ -150,8 +226,109 @@ builder.Services.AddResponseCompression(opts =>
     opts.EnableForHttps = true;
     opts.MimeTypes = new[] { "application/octet-stream", "application/wasm", "application/x-dotnet" };
 });
-builder.Services.AddCors(opts => opts.AddPolicy("All",
-    p => p.AllowAnyOrigin().AllowAnyMethod().AllowAnyHeader()));
+
+// CORS is an allow-list, not "any origin". The API carries bearer tokens and billing
+// operations; letting any web page call it is a needless exposure. The Blazor client is
+// served from the same origin, so it is unaffected. Extra origins (a LAN test URL, a second
+// host name) are added in configuration without a rebuild.
+var corsOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>()
+    ?? Array.Empty<string>();
+if (corsOrigins.Length == 0)
+{
+    corsOrigins = new[]
+    {
+        "https://energy.aysad.ir",
+        "http://localhost:5204",
+        "http://192.168.1.125:5204"
+    };
+}
+builder.Services.AddCors(opts => opts.AddPolicy("Panel", p => p
+    .WithOrigins(corsOrigins)
+    .AllowAnyMethod()
+    .AllowAnyHeader()));
+
+// Ingestion protection:
+//   * per-device token bucket, applied inside the controller after authentication (see
+//     DeviceRateLimiter). This is the real guard: it is keyed on authenticated device ids,
+//     so an attacker cannot grow it, and it allows ~15x the normal cadence.
+//   * the per-IP window below is OPTIONAL and OFF by default (Ingestion:IpRateLimitPerMinute).
+//     It used to be a hard 300/min, which is only ~75 meters publishing every 15 s. A site
+//     with 500 meters behind one NAT/CGNAT address - the normal case on mobile and many ISP
+//     links - would have had most of its own fleet rejected by its own server. Turn it on
+//     only when the app is directly reachable and needs a flood guard, and size it above
+//     (devices x publishes per minute).
+//   * everything else (the panel, static files) is explicitly not limited.
+var ingestIpLimitPerMinute = builder.Configuration.GetValue("Ingestion:IpRateLimitPerMinute", 0);
+
+builder.Services.AddRateLimiter(opts =>
+{
+    opts.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+
+    opts.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(ctx =>
+    {
+        if (ingestIpLimitPerMinute <= 0 || !ctx.Request.Path.StartsWithSegments("/api/ingestion"))
+            return RateLimitPartition.GetNoLimiter("unlimited");
+
+        var ip = ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        return RateLimitPartition.GetFixedWindowLimiter("ingest-ip:" + ip, _ =>
+            new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = ingestIpLimitPerMinute,
+                Window = TimeSpan.FromMinutes(1),
+                QueueLimit = 0
+            });
+    });
+
+    opts.OnRejected = async (context, ct) =>
+    {
+        context.HttpContext.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+        context.HttpContext.Response.Headers.RetryAfter = "6";
+        await context.HttpContext.Response.WriteAsJsonAsync(new
+        {
+            error = "Busy",
+            code = "rate_limited",
+            retryAfterSeconds = 6
+        }, ct);
+    };
+});
+
+builder.Services.AddSingleton<DeviceRateLimiter>();
+builder.Services.AddSingleton<DeviceConfigCache>();
+builder.Services.AddSingleton<IngestionMetrics>();
+builder.Services.AddHealthChecks();
+
+// Behind the hosting proxy, without this the app sees every request from 127.0.0.1 over
+// http: the per-IP rate limiter would treat the whole fleet as one client, and redirects
+// would point at http on an https site. The default trust list (loopback only) is kept
+// unless the proxy is on another machine, which is opt-in and explicit.
+builder.Services.Configure<ForwardedHeadersOptions>(options =>
+{
+    options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+    options.ForwardLimit = builder.Configuration.GetValue("Security:ForwardedHeadersLimit", 2);
+
+    if (builder.Configuration.GetValue("Security:TrustForwardedHeaders", false))
+    {
+        // Trust whatever the immediate proxy sends. Only enable this when the app is not
+        // directly reachable, otherwise a client can spoof X-Forwarded-For and dodge the
+        // per-IP limiter.
+        options.KnownNetworks.Clear();
+        options.KnownProxies.Clear();
+    }
+});
+
+// Off by default: the current deployment terminates TLS at the hosting proxy and may not
+// send X-Forwarded-Proto, in which case a redirect loop would take the site down. Enable
+// with Security:RequireHttps=true once the proxy is confirmed to forward the scheme.
+var requireHttps = builder.Configuration.GetValue("Security:RequireHttps", false);
+if (requireHttps)
+{
+    builder.Services.AddHsts(options =>
+    {
+        options.MaxAge = TimeSpan.FromDays(180);
+        options.IncludeSubDomains = false;
+        options.Preload = false;
+    });
+}
 
 var app = builder.Build();
 
@@ -165,6 +342,73 @@ if (anchorKeyProblem is not null)
     else
         throw new InvalidOperationException(anchorKeyProblem);
 }
+
+// Operability warning: without per-device keys every known+active DeviceId is trusted.
+// This is the deliberate migration state (fleet has no keys in NVS yet); it must be
+// loud in the log so nobody mistakes it for full device authentication.
+if (!builder.Configuration.GetValue<bool>("Ingestion:RequireDeviceAuth"))
+{
+    app.Logger.LogWarning(
+        "Ingestion: RequireDeviceAuth=false — devices are accepted on DeviceId alone. " +
+        "Provision keys via POST /api/v2/devices/api-keys/bulk, then set RequireDeviceAuth=true.");
+}
+
+// Zero-touch enrolment needs a strong, stable secret: it is the HMAC key behind both
+// the enrolment tokens and the derived device keys. A missing or short secret must not
+// silently disable enrolment (devices would then never get a key) and must never be a
+// guessable string. Fail closed outside Development.
+{
+    var opts = builder.Configuration.GetSection(IngestionSecurityOptions.SectionName)
+        .Get<IngestionSecurityOptions>() ?? new IngestionSecurityOptions();
+    string? secretProblem = null;
+    if (opts.AutoProvisionKeys)
+    {
+        if (string.IsNullOrWhiteSpace(opts.EnrollmentSecret))
+            secretProblem = "Ingestion:AutoProvisionKeys=true but Ingestion:EnrollmentSecret is empty.";
+        else if (opts.EnrollmentSecret.Trim().Length < 32)
+            secretProblem = "Ingestion:EnrollmentSecret must be at least 32 characters.";
+        else if (opts.AutoProvisionUntilUtc is { } until && until <= DateTime.UtcNow)
+            app.Logger.LogWarning(
+                "Ingestion: enrolment window already closed at {Until:o}; unprovisioned devices cannot enrol.",
+                until);
+        else
+            app.Logger.LogInformation(
+                "Ingestion: zero-touch enrolment is OPEN (AutoProvisionKeys=true, until {Until}).",
+                opts.AutoProvisionUntilUtc?.ToString("o") ?? "no deadline");
+    }
+    else
+    {
+        app.Logger.LogInformation("Ingestion: zero-touch enrolment is CLOSED (AutoProvisionKeys=false).");
+    }
+
+    if (secretProblem is not null)
+    {
+        if (app.Environment.IsDevelopment())
+            app.Logger.LogWarning("Ingestion: {Problem}", secretProblem);
+        else
+            throw new InvalidOperationException(secretProblem);
+    }
+}
+
+// Secret reuse check. The values this deployment used before the 2026 rotation were visible
+// in a console log and in a published archive; if any of them is still configured, every
+// signed token and every stored anchor is forgeable by whoever saw them. Startup stays up
+// (a metering site must not go dark over configuration) but the condition is loud in the
+// log and in /health so it cannot be forgotten.
+var secretFindings = SecretHygiene.Inspect(builder.Configuration);
+foreach (var finding in secretFindings)
+{
+    app.Logger.LogError(
+        "SECURITY: {Secret} still uses a previously exposed value ({Exposure}, fingerprint {Fingerprint}). Rotate it — see docs/secrets-rotation.md.",
+        finding.Secret, finding.Exposure, finding.Fingerprint);
+}
+if (secretFindings.Count > 0)
+    app.Logger.LogError(
+        "SECURITY: {Count} secret(s) need rotation. /health reports status=degraded until they are replaced.",
+        secretFindings.Count);
+
+// Must run before anything reads the client address or scheme (rate limiter, auth audit).
+app.UseForwardedHeaders();
 
 // Exception handling middleware
 app.UseMiddleware<ExceptionHandlingMiddleware>();
@@ -204,8 +448,8 @@ BEGIN
     CREATE TABLE DeviceConfigs (
         Id uniqueidentifier NOT NULL PRIMARY KEY,
         DeviceId nvarchar(450) NOT NULL,
-        OverVoltageThreshold float NOT NULL DEFAULT 253,
-        UnderVoltageThreshold float NOT NULL DEFAULT 207,
+        OverVoltageThreshold float NOT NULL DEFAULT 260,
+        UnderVoltageThreshold float NOT NULL DEFAULT 195,
         OverCurrentThreshold float NOT NULL DEFAULT 20,
         PhaseImbalanceThreshold float NOT NULL DEFAULT 15,
         LowPFThreshold float NOT NULL DEFAULT 0.80,
@@ -213,9 +457,20 @@ BEGIN
         FreqMaxThreshold float NOT NULL DEFAULT 50.5,
         HighPowerThreshold float NOT NULL DEFAULT 5000,
         TemperatureThreshold float NOT NULL DEFAULT 40,
+        TempOffsetC decimal(10,2) NOT NULL DEFAULT 0,
         PublishIntervalMs int NOT NULL DEFAULT 15000,
         IsSavingEnabled bit NOT NULL DEFAULT 1,
         AlarmSoundEnabled bit NOT NULL DEFAULT 1,
+        AlarmOverVoltageEnabled bit NOT NULL DEFAULT 1,
+        AlarmUnderVoltageEnabled bit NOT NULL DEFAULT 1,
+        AlarmOverCurrentEnabled bit NOT NULL DEFAULT 1,
+        AlarmPhaseImbalanceEnabled bit NOT NULL DEFAULT 1,
+        AlarmLowPfEnabled bit NOT NULL DEFAULT 1,
+        AlarmFrequencyEnabled bit NOT NULL DEFAULT 1,
+        AlarmHighPowerEnabled bit NOT NULL DEFAULT 1,
+        AlarmTemperatureEnabled bit NOT NULL DEFAULT 1,
+        AlarmPhaseLossEnabled bit NOT NULL DEFAULT 1,
+        AlarmRevision int NOT NULL DEFAULT 1,
         UpdatedAt datetime2 NOT NULL DEFAULT GETUTCDATE()
     );
     CREATE UNIQUE INDEX IX_DeviceConfigs_DeviceId ON DeviceConfigs (DeviceId);
@@ -242,6 +497,36 @@ END");
     }
     catch (Exception ex) { logger.LogWarning(ex, "Migration: TemperatureThreshold column"); }
 
+    // Centralised alarm rules: per-alarm enable switches + revision on DeviceConfigs,
+    // and the applied/clear handshake columns on Devices.
+    try
+    {
+        db.Database.ExecuteSqlRaw(@"
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('DeviceConfigs') AND name = 'AlarmOverVoltageEnabled')
+    ALTER TABLE DeviceConfigs ADD AlarmOverVoltageEnabled bit NOT NULL DEFAULT 1 WITH VALUES;
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('DeviceConfigs') AND name = 'AlarmUnderVoltageEnabled')
+    ALTER TABLE DeviceConfigs ADD AlarmUnderVoltageEnabled bit NOT NULL DEFAULT 1 WITH VALUES;
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('DeviceConfigs') AND name = 'AlarmOverCurrentEnabled')
+    ALTER TABLE DeviceConfigs ADD AlarmOverCurrentEnabled bit NOT NULL DEFAULT 1 WITH VALUES;
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('DeviceConfigs') AND name = 'AlarmPhaseImbalanceEnabled')
+    ALTER TABLE DeviceConfigs ADD AlarmPhaseImbalanceEnabled bit NOT NULL DEFAULT 1 WITH VALUES;
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('DeviceConfigs') AND name = 'AlarmLowPfEnabled')
+    ALTER TABLE DeviceConfigs ADD AlarmLowPfEnabled bit NOT NULL DEFAULT 1 WITH VALUES;
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('DeviceConfigs') AND name = 'AlarmFrequencyEnabled')
+    ALTER TABLE DeviceConfigs ADD AlarmFrequencyEnabled bit NOT NULL DEFAULT 1 WITH VALUES;
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('DeviceConfigs') AND name = 'AlarmHighPowerEnabled')
+    ALTER TABLE DeviceConfigs ADD AlarmHighPowerEnabled bit NOT NULL DEFAULT 1 WITH VALUES;
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('DeviceConfigs') AND name = 'AlarmTemperatureEnabled')
+    ALTER TABLE DeviceConfigs ADD AlarmTemperatureEnabled bit NOT NULL DEFAULT 1 WITH VALUES;
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('DeviceConfigs') AND name = 'AlarmPhaseLossEnabled')
+    ALTER TABLE DeviceConfigs ADD AlarmPhaseLossEnabled bit NOT NULL DEFAULT 1 WITH VALUES;
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('DeviceConfigs') AND name = 'AlarmRevision')
+    ALTER TABLE DeviceConfigs ADD AlarmRevision int NOT NULL DEFAULT 1 WITH VALUES;
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('DeviceConfigs') AND name = 'TempOffsetC')
+    ALTER TABLE DeviceConfigs ADD TempOffsetC decimal(10,2) NOT NULL DEFAULT 0 WITH VALUES;");
+    }
+    catch (Exception ex) { logger.LogWarning(ex, "Migration: alarm columns on DeviceConfigs"); }
+
     // Create Devices table if missing
     try
     {
@@ -263,6 +548,22 @@ BEGIN
 END");
     }
     catch (Exception ex) { logger.LogWarning(ex, "Migration: Devices table"); }
+
+    // Alarm revision/clear handshake columns on Devices. Must run after the table exists so
+    // a fresh install gets them too (an ALTER on a missing table would be swallowed).
+    try
+    {
+        db.Database.ExecuteSqlRaw(@"
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Devices') AND name = 'AlarmAppliedRevision')
+    ALTER TABLE Devices ADD AlarmAppliedRevision int NULL;
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Devices') AND name = 'AlarmAppliedAt')
+    ALTER TABLE Devices ADD AlarmAppliedAt datetime2 NULL;
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Devices') AND name = 'AlarmClearEpoch')
+    ALTER TABLE Devices ADD AlarmClearEpoch int NOT NULL DEFAULT 0 WITH VALUES;
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Devices') AND name = 'AlarmClearApplied')
+    ALTER TABLE Devices ADD AlarmClearApplied int NULL;");
+    }
+    catch (Exception ex) { logger.LogWarning(ex, "Migration: alarm handshake columns on Devices"); }
 
     // Add Phase connection status columns to Devices if missing
     try
@@ -288,6 +589,202 @@ BEGIN
 END");
     }
     catch (Exception ex) { logger.LogWarning(ex, "Migration: ResetPending column"); }
+
+    // Firmware OTA: last version the meter reported, plus the release/job tables.
+    try
+    {
+        db.Database.ExecuteSqlRaw(@"
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Devices') AND name = 'FirmwareVersion')
+BEGIN
+    ALTER TABLE Devices ADD FirmwareVersion nvarchar(32) NULL;
+    ALTER TABLE Devices ADD FirmwareReportedAt datetime2 NULL;
+    ALTER TABLE Devices ADD FirmwareUpdatedAt datetime2 NULL;
+END");
+    }
+    catch (Exception ex) { logger.LogWarning(ex, "Migration: firmware columns on Devices"); }
+
+    // Manual multiplicative calibration: one factor set per phase. New rows (and every
+    // existing device after this migration) default to a NEUTRAL 1.0000, so an
+    // uncalibrated meter reports the raw PZEM value instead of silently multiplying it by
+    // a leftover factory constant. Revision starts at 1 so the first publish after the
+    // 9.18 firmware receives the factor set without an operator touching the device.
+    try
+    {
+        var factorColumns = new[]
+        {
+            "VA", "IA", "PA", "PfA", "EA", "OA",
+            "VB", "IB", "PB", "PfB", "EB", "OB",
+            "VC", "IC", "PC", "PfC", "EC", "OC"
+        };
+
+        foreach (var col in factorColumns)
+        {
+            // Offsets are additive amps and default to 0; every gain defaults to 1.
+            var isOffset = col.Length == 2 && col[0] == 'O';
+            // Column names come from the fixed array above (never user input), so plain
+            // concatenation is safe here and keeps the SQL-injection analyzer quiet.
+            var sql = "\nIF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Devices') AND name = 'Cal"
+                      + col + "')\n    ALTER TABLE Devices ADD Cal" + col
+                      + " decimal(9,4) NOT NULL DEFAULT " + (isOffset ? "0" : "1") + " WITH VALUES;";
+            db.Database.ExecuteSqlRaw(sql);
+        }
+
+        db.Database.ExecuteSqlRaw(@"
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Devices') AND name = 'CalEnabled')
+    ALTER TABLE Devices ADD CalEnabled bit NOT NULL DEFAULT 1 WITH VALUES;
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Devices') AND name = 'CalRevision')
+    ALTER TABLE Devices ADD CalRevision int NOT NULL DEFAULT 1 WITH VALUES;
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Devices') AND name = 'CalAppliedRevision')
+    ALTER TABLE Devices ADD CalAppliedRevision int NULL;
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Devices') AND name = 'CalAppliedAt')
+    ALTER TABLE Devices ADD CalAppliedAt datetime2 NULL;
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Devices') AND name = 'CalUpdatedAt')
+    ALTER TABLE Devices ADD CalUpdatedAt datetime2 NULL;
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Devices') AND name = 'CalUpdatedBy')
+    ALTER TABLE Devices ADD CalUpdatedBy nvarchar(256) NULL;
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Devices') AND name = 'CalNote')
+    ALTER TABLE Devices ADD CalNote nvarchar(500) NULL;");
+    }
+    catch (Exception ex) { logger.LogWarning(ex, "Migration: calibration columns on Devices"); }
+
+    try
+    {
+        db.Database.ExecuteSqlRaw(@"
+IF NOT EXISTS (SELECT 1 FROM sys.objects WHERE object_id = OBJECT_ID('FirmwareReleases') AND type = 'U')
+BEGIN
+    CREATE TABLE FirmwareReleases (
+        Id uniqueidentifier NOT NULL PRIMARY KEY,
+        Model nvarchar(60) NOT NULL DEFAULT 'energy_monitor',
+        Version nvarchar(32) NOT NULL,
+        FileName nvarchar(200) NOT NULL DEFAULT N'',
+        FilePath nvarchar(400) NOT NULL DEFAULT N'',
+        SizeBytes bigint NOT NULL DEFAULT 0,
+        Sha256 nvarchar(64) NOT NULL DEFAULT N'',
+        ReleaseNotes nvarchar(max) NULL,
+        IsActive bit NOT NULL DEFAULT 0,
+        CreatedAt datetime2 NOT NULL DEFAULT GETUTCDATE(),
+        CreatedBy nvarchar(max) NULL,
+        ActivatedAt datetime2 NULL
+    );
+    CREATE UNIQUE INDEX IX_FirmwareReleases_Model_Version ON FirmwareReleases (Model, Version);
+END");
+    }
+    catch (Exception ex) { logger.LogWarning(ex, "Migration: FirmwareReleases table"); }
+
+    try
+    {
+        db.Database.ExecuteSqlRaw(@"
+IF NOT EXISTS (SELECT 1 FROM sys.objects WHERE object_id = OBJECT_ID('FirmwareUpdateJobs') AND type = 'U')
+BEGIN
+    CREATE TABLE FirmwareUpdateJobs (
+        Id uniqueidentifier NOT NULL PRIMARY KEY,
+        DeviceGuid uniqueidentifier NOT NULL,
+        DeviceId nvarchar(100) NOT NULL,
+        CenterId uniqueidentifier NOT NULL,
+        ReleaseId uniqueidentifier NOT NULL,
+        FromVersion nvarchar(32) NOT NULL DEFAULT N'',
+        TargetVersion nvarchar(32) NOT NULL DEFAULT N'',
+        Status nvarchar(20) NOT NULL DEFAULT N'Pending',
+        CreatedAt datetime2 NOT NULL DEFAULT GETUTCDATE(),
+        CreatedBy nvarchar(max) NULL,
+        DeliveredAt datetime2 NULL,
+        CompletedAt datetime2 NULL,
+        LastReportAt datetime2 NULL,
+        Attempts int NOT NULL DEFAULT 0,
+        Error nvarchar(500) NULL,
+        Message nvarchar(200) NULL
+    );
+    CREATE INDEX IX_FirmwareUpdateJobs_DeviceId_Status ON FirmwareUpdateJobs (DeviceId, Status);
+    CREATE INDEX IX_FirmwareUpdateJobs_CreatedAt ON FirmwareUpdateJobs (CreatedAt);
+END");
+    }
+    catch (Exception ex) { logger.LogWarning(ex, "Migration: FirmwareUpdateJobs table"); }
+
+    // Board types: the fleet is no longer limited to the two boards that used to be
+    // hard-coded in FirmwareService. A SuperAdmin defines each board once, device creation
+    // picks one, and a release is bound to exactly one board. Code is kept equal to the
+    // legacy FirmwareReleases.Model so existing rows and the unique (Model, Version) index
+    // keep working without a data rewrite.
+    try
+    {
+        db.Database.ExecuteSqlRaw(@"
+IF NOT EXISTS (SELECT 1 FROM sys.objects WHERE object_id = OBJECT_ID('BoardTypes') AND type = 'U')
+BEGIN
+    CREATE TABLE BoardTypes (
+        Id uniqueidentifier NOT NULL PRIMARY KEY,
+        Code nvarchar(60) NOT NULL,
+        Name nvarchar(120) NOT NULL,
+        HardwareTag nvarchar(32) NOT NULL,
+        VersionFile nvarchar(64) NOT NULL,
+        StableBin nvarchar(128) NOT NULL,
+        DefaultPhaseCount int NOT NULL DEFAULT 3,
+        IsActive bit NOT NULL DEFAULT 1,
+        SortOrder int NOT NULL DEFAULT 0,
+        Notes nvarchar(500) NULL,
+        CreatedAt datetime2 NOT NULL DEFAULT GETUTCDATE(),
+        CreatedBy nvarchar(256) NULL
+    );
+    CREATE UNIQUE INDEX IX_BoardTypes_Code ON BoardTypes (Code);
+    CREATE UNIQUE INDEX IX_BoardTypes_HardwareTag ON BoardTypes (HardwareTag);
+END");
+
+        // Seed the two boards that already exist in production. Fixed ids keep this
+        // migration idempotent across restarts.
+        //
+        // The classic build predates HW_TAG, so it cannot report a tag. Its upload check
+        // instead matches the uppercase "ESP32" literal that is compiled into every classic
+        // image (\"Energy Monitor - ESP32 Client\"). The D1 image also contains that literal,
+        // but the foreign-tag check below rejects it because the D1 tag is longer and present.
+        db.Database.ExecuteSqlRaw(@"
+IF NOT EXISTS (SELECT 1 FROM BoardTypes WHERE Code = 'energy_monitor')
+    INSERT INTO BoardTypes (Id, Code, Name, HardwareTag, VersionFile, StableBin, SortOrder)
+    VALUES ('11111111-1111-1111-1111-111111111111', 'energy_monitor',
+            N'ESP32 (برد اصلی)', 'ESP32', 'version.txt', 'energy_monitor.ino.bin', 1);
+
+IF NOT EXISTS (SELECT 1 FROM BoardTypes WHERE Code = 'energy_monitor_d1')
+    INSERT INTO BoardTypes (Id, Code, Name, HardwareTag, VersionFile, StableBin, SortOrder)
+    VALUES ('22222222-2222-2222-2222-222222222222', 'energy_monitor_d1',
+            N'Wemos D1 mini ESP32', 'd1mini32', 'version_d1.txt', 'energy_monitor_d1.ino.bin', 2);
+
+-- Correct the earlier lowercase default without touching an admin-edited value.
+UPDATE BoardTypes SET HardwareTag = 'ESP32'
+WHERE Code = 'energy_monitor' AND HardwareTag = 'esp32';");
+
+        db.Database.ExecuteSqlRaw(@"
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Devices') AND name = 'BoardTypeId')
+    ALTER TABLE Devices ADD BoardTypeId uniqueidentifier NULL;
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('FirmwareReleases') AND name = 'BoardTypeId')
+    ALTER TABLE FirmwareReleases ADD BoardTypeId uniqueidentifier NULL;");
+
+        // Indexes in a separate batch: SQL Server compiles a batch as a unit, so a
+        // CREATE INDEX that names a column added earlier in the same batch can fail.
+        db.Database.ExecuteSqlRaw(@"
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_Devices_BoardTypeId' AND object_id = OBJECT_ID('Devices'))
+    CREATE INDEX IX_Devices_BoardTypeId ON Devices (BoardTypeId);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_FirmwareReleases_BoardTypeId' AND object_id = OBJECT_ID('FirmwareReleases'))
+    CREATE INDEX IX_FirmwareReleases_BoardTypeId ON FirmwareReleases (BoardTypeId);");
+
+        // Releases: Model is the authoritative legacy key.
+        db.Database.ExecuteSqlRaw(@"
+UPDATE r SET BoardTypeId = b.Id
+FROM FirmwareReleases r
+JOIN BoardTypes b ON b.Code = r.Model
+WHERE r.BoardTypeId IS NULL;");
+
+        // Devices: the tag the hardware actually reported wins. Anything that never
+        // reported a tag is a classic board, which is the same default the old
+        // FirmwareChannel.ForHardwareTag used - so no meter becomes un-updatable.
+        db.Database.ExecuteSqlRaw(@"
+UPDATE d SET BoardTypeId = b.Id
+FROM Devices d
+JOIN BoardTypes b ON b.HardwareTag = d.HardwareTag
+WHERE d.BoardTypeId IS NULL;
+
+UPDATE Devices
+SET BoardTypeId = '11111111-1111-1111-1111-111111111111'
+WHERE BoardTypeId IS NULL;");
+    }
+    catch (Exception ex) { logger.LogWarning(ex, "Migration: BoardTypes table and device/release links"); }
 
     // Add PhaseCount column (1=single-phase, 3=three-phase)
     try
@@ -344,6 +841,89 @@ IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('EnergySnap
     ALTER TABLE EnergySnapshots ADD RecordHash nvarchar(64) NULL;");
     }
     catch (Exception ex) { logger.LogWarning(ex, "Migration: EnergySnapshots chain columns"); }
+
+    // Single-source measurement columns (apparent VA, reactive VAr, total PF).
+    // They are stored exactly as the device measured them so the dashboard/report/mobile
+    // never rebuild S and Q from V/I/P again. Default 0 keeps legacy rows readable.
+    //
+    // The type MUST be decimal, matching the C# properties. An earlier version of this
+    // migration created them as `float`; EF then asked SqlDataReader for a Decimal and got
+    // a Double, which threw InvalidCastException on *every* read and turned
+    // /api/dashboard/fulldata/<id> into a 500 ("device looks offline" while publishes were
+    // fine). New installs get decimal straight away; existing databases are repaired below.
+    try
+    {
+        db.Database.ExecuteSqlRaw(@"
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('EnergySnapshots') AND name = 'ApparentA')
+BEGIN
+    ALTER TABLE EnergySnapshots ADD ApparentA decimal(18,4) NOT NULL DEFAULT 0;
+    ALTER TABLE EnergySnapshots ADD ReactiveA decimal(18,4) NOT NULL DEFAULT 0;
+    ALTER TABLE EnergySnapshots ADD ApparentB decimal(18,4) NOT NULL DEFAULT 0;
+    ALTER TABLE EnergySnapshots ADD ReactiveB decimal(18,4) NOT NULL DEFAULT 0;
+    ALTER TABLE EnergySnapshots ADD ApparentC decimal(18,4) NOT NULL DEFAULT 0;
+    ALTER TABLE EnergySnapshots ADD ReactiveC decimal(18,4) NOT NULL DEFAULT 0;
+    ALTER TABLE EnergySnapshots ADD ApparentTotal decimal(18,4) NOT NULL DEFAULT 0;
+    ALTER TABLE EnergySnapshots ADD ReactiveTotal decimal(18,4) NOT NULL DEFAULT 0;
+    ALTER TABLE EnergySnapshots ADD PfTotal decimal(18,4) NOT NULL DEFAULT 0;
+END");
+    }
+    catch (Exception ex) { logger.LogWarning(ex, "Migration: EnergySnapshots S/Q columns"); }
+
+    // Repair databases created by the float version of the migration above. Idempotent:
+    // the block only runs while at least one of the nine columns is still float/real.
+    // The DEFAULT constraint must be dropped before ALTER COLUMN (SQL Server 5074/4922)
+    // and re-added afterwards, so the statement is built dynamically per column.
+    try
+    {
+        db.Database.ExecuteSqlRaw(@"
+DECLARE @drop nvarchar(max) = N'', @alter nvarchar(max) = N'', @add nvarchar(max) = N'';
+SELECT @drop  = @drop  + N'ALTER TABLE dbo.EnergySnapshots DROP CONSTRAINT ' + QUOTENAME(dc.name) + N';' + CHAR(10),
+       @alter = @alter + N'ALTER TABLE dbo.EnergySnapshots ALTER COLUMN ' + QUOTENAME(c.name) + N' decimal(18,4) NOT NULL;' + CHAR(10),
+       @add   = @add   + N'ALTER TABLE dbo.EnergySnapshots ADD CONSTRAINT DF_EnergySnapshots_' + c.name + N' DEFAULT 0 FOR ' + QUOTENAME(c.name) + N';' + CHAR(10)
+FROM sys.columns c
+JOIN sys.types t ON t.user_type_id = c.user_type_id
+LEFT JOIN sys.default_constraints dc
+       ON dc.parent_object_id = c.object_id AND dc.parent_column_id = c.column_id
+WHERE c.object_id = OBJECT_ID('dbo.EnergySnapshots')
+  AND c.name IN ('ApparentA','ReactiveA','ApparentB','ReactiveB','ApparentC',
+                 'ReactiveC','ApparentTotal','ReactiveTotal','PfTotal')
+  AND t.name IN ('float','real');
+IF @alter <> N''
+BEGIN
+    IF @drop <> N'' EXEC sp_executesql @drop;
+    EXEC sp_executesql @alter;
+    IF @add <> N'' EXEC sp_executesql @add;
+END");
+    }
+    catch (Exception ex) { logger.LogWarning(ex, "Migration: EnergySnapshots S/Q column type repair"); }
+
+    // One-time backfill for rows stored before firmware 9.10 sent S/Q. The WHERE clause
+    // makes it self-disabling: rows already carrying a value are never touched again, so
+    // device-measured numbers are never overwritten by a derived one.
+    try
+    {
+        var backfilled = db.Database.ExecuteSqlRaw(@"
+UPDATE EnergySnapshots
+SET ApparentA = VoltageA * CurrentA,
+    ApparentB = VoltageB * CurrentB,
+    ApparentC = VoltageC * CurrentC,
+    ApparentTotal = VoltageA * CurrentA + VoltageB * CurrentB + VoltageC * CurrentC,
+    ReactiveA = CASE WHEN VoltageA * CurrentA > PowerA
+                     THEN SQRT((VoltageA * CurrentA) * (VoltageA * CurrentA) - PowerA * PowerA) ELSE 0 END,
+    ReactiveB = CASE WHEN VoltageB * CurrentB > PowerB
+                     THEN SQRT((VoltageB * CurrentB) * (VoltageB * CurrentB) - PowerB * PowerB) ELSE 0 END,
+    ReactiveC = CASE WHEN VoltageC * CurrentC > PowerC
+                     THEN SQRT((VoltageC * CurrentC) * (VoltageC * CurrentC) - PowerC * PowerC) ELSE 0 END,
+    PfTotal = CASE WHEN (VoltageA * CurrentA + VoltageB * CurrentB + VoltageC * CurrentC) > 0
+                   THEN CASE WHEN TotalPower / (VoltageA * CurrentA + VoltageB * CurrentB + VoltageC * CurrentC) > 1
+                             THEN 1 ELSE TotalPower / (VoltageA * CurrentA + VoltageB * CurrentB + VoltageC * CurrentC) END
+                   ELSE 0 END
+WHERE ApparentA = 0 AND ApparentB = 0 AND ApparentC = 0
+  AND (CurrentA > 0 OR CurrentB > 0 OR CurrentC > 0)");
+        if (backfilled > 0)
+            logger.LogInformation("Migration: backfilled S/Q/PF for {Count} legacy snapshot rows", backfilled);
+    }
+    catch (Exception ex) { logger.LogWarning(ex, "Migration: EnergySnapshots S/Q backfill"); }
 
     // Signed external anchors of the chain head (see ChainAnchorEngine). Append-only.
     // Schema is explicit: the app's login has a non-dbo default schema, so an unqualified
@@ -423,7 +1003,7 @@ END");
     catch (Exception ex) { logger.LogWarning(ex, "Migration: EnergyConsumptions table"); }
 
     // Ensure query index exists even if table was created outside this block.
-    // Non-unique + covered (duplicates exist in prod data; unique creation would fail).
+    // Covered (INCLUDE) so the dashboard/report SUMs never touch the clustered table.
     try
     {
         db.Database.ExecuteSqlRaw(@"
@@ -431,6 +1011,48 @@ IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID('EnergyCons
     CREATE NONCLUSTERED INDEX IX_EnergyConsumptions_DeviceId_Timestamp ON EnergyConsumptions (DeviceId, Timestamp) INCLUDE (DeltaA, DeltaB, DeltaC);");
     }
     catch (Exception ex) { logger.LogWarning(ex, "Migration: EnergyConsumptions index"); }
+
+    // Legacy retries inserted the same (DeviceId, Timestamp) twice. Billing already
+    // collapses them, but the dashboard and reports summed the table directly, so the
+    // live screen could show more energy than the invoice. Delete the extra copies once
+    // (keep the lowest Id, exactly the row billing kept) and then make the database refuse
+    // new ones: ingestion is serialised per device and only accepts strictly newer
+    // timestamps, so a genuine duplicate can only be a retry.
+    try
+    {
+        var removed = db.Database.ExecuteSqlRaw(@"
+;WITH dup AS (
+    SELECT Id, ROW_NUMBER() OVER (PARTITION BY DeviceId, [Timestamp] ORDER BY Id) AS rn
+    FROM dbo.EnergyConsumptions
+)
+DELETE FROM dup WHERE rn > 1;");
+        if (removed > 0)
+            logger.LogWarning("Migration: removed {Count} duplicate EnergyConsumptions rows", removed);
+    }
+    catch (Exception ex) { logger.LogWarning(ex, "Migration: EnergyConsumptions duplicate cleanup"); }
+
+    try
+    {
+        // The unique index is the guarantee that every reader (dashboard, reports, mobile,
+        // billing) totals the same rows. If the cleanup above could not run, creating it
+        // fails and the covered non-unique index above keeps the queries fast.
+        db.Database.ExecuteSqlRaw(@"
+IF EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID('EnergyConsumptions') AND name = 'IX_EnergyConsumptions_DeviceId_Timestamp' AND is_unique = 0)
+    DROP INDEX IX_EnergyConsumptions_DeviceId_Timestamp ON EnergyConsumptions;
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID('EnergyConsumptions') AND name = 'IX_EnergyConsumptions_DeviceId_Timestamp')
+    CREATE UNIQUE NONCLUSTERED INDEX IX_EnergyConsumptions_DeviceId_Timestamp ON EnergyConsumptions (DeviceId, Timestamp) INCLUDE (DeltaA, DeltaB, DeltaC);");
+    }
+    catch (Exception ex)
+    {
+        logger.LogWarning(ex, "Migration: EnergyConsumptions unique index");
+        try
+        {
+            db.Database.ExecuteSqlRaw(@"
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID('EnergyConsumptions') AND name = 'IX_EnergyConsumptions_DeviceId_Timestamp')
+    CREATE NONCLUSTERED INDEX IX_EnergyConsumptions_DeviceId_Timestamp ON EnergyConsumptions (DeviceId, Timestamp) INCLUDE (DeltaA, DeltaB, DeltaC);");
+        }
+        catch { }
+    }
 
     // Add IsBackfill column if missing
     try
@@ -449,6 +1071,33 @@ IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('EnergyCons
     ALTER TABLE EnergyConsumptions ADD PersianTimestamp nvarchar(max) NOT NULL DEFAULT '';");
     }
     catch (Exception ex) { logger.LogWarning(ex, "Migration: EnergyConsumptions PersianTimestamp column"); }
+
+    // Recovered-data episodes: one row per gap whose energy arrived late (outage / no
+    // internet). Written by ingestion, read by the dashboard card. Kept in its own table
+    // so the card is an O(1) lookup instead of a month-long snapshot scan.
+    try
+    {
+        db.Database.ExecuteSqlRaw(@"
+IF NOT EXISTS (SELECT 1 FROM sys.objects WHERE object_id = OBJECT_ID('EnergyBackfillEpisodes') AND type = 'U')
+BEGIN
+    CREATE TABLE EnergyBackfillEpisodes (
+        Id int IDENTITY(1,1) NOT NULL PRIMARY KEY,
+        DeviceId nvarchar(100) NOT NULL,
+        FromUtc datetime2 NOT NULL,
+        ToUtc datetime2 NOT NULL,
+        KWhA decimal(18,4) NOT NULL DEFAULT 0,
+        KWhB decimal(18,4) NOT NULL DEFAULT 0,
+        KWhC decimal(18,4) NOT NULL DEFAULT 0,
+        DetectedAtUtc datetime2 NOT NULL,
+        Source nvarchar(16) NOT NULL DEFAULT 'cumulative'
+    );
+    CREATE UNIQUE INDEX IX_EnergyBackfillEpisodes_DeviceId_ToUtc
+        ON EnergyBackfillEpisodes (DeviceId, ToUtc);
+    CREATE INDEX IX_EnergyBackfillEpisodes_DetectedAtUtc
+        ON EnergyBackfillEpisodes (DetectedAtUtc);
+END");
+    }
+    catch (Exception ex) { logger.LogWarning(ex, "Migration: EnergyBackfillEpisodes table"); }
 
     // Create EnergyLimits table if missing
     try
@@ -557,6 +1206,27 @@ IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Centers') 
     try { db.Database.ExecuteSqlRaw("IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('AlarmLogs') AND name = 'ResolvedAt') ALTER TABLE AlarmLogs ADD ResolvedAt datetime2 NULL"); } catch (Exception ex) { logger.LogWarning(ex, "Migration: ResolvedAt"); }
     try { db.Database.ExecuteSqlRaw("IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('AlarmLogs') AND name = 'DeviceId') ALTER TABLE AlarmLogs ADD DeviceId nvarchar(450) NULL"); logger.LogInformation("Migration: DeviceId column OK"); } catch (Exception ex) { logger.LogWarning(ex, "Migration: DeviceId column"); }
     try { db.Database.ExecuteSqlRaw("IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID('AlarmLogs') AND name = 'IX_AlarmLogs_DeviceId') CREATE INDEX IX_AlarmLogs_DeviceId ON AlarmLogs (DeviceId) WHERE DeviceId IS NOT NULL"); } catch (Exception ex) { logger.LogWarning(ex, "Migration: DeviceId index"); }
+
+    // Hardware tag reported by the device ("d1mini32" for the Wemos D1 mini build). The
+    // firmware page uses it to choose the right OTA channel per device; classic firmware that
+    // predates the field sends nothing, which correctly means "classic board".
+    try { db.Database.ExecuteSqlRaw("IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Devices') AND name = 'HardwareTag') ALTER TABLE Devices ADD HardwareTag nvarchar(32) NULL"); } catch (Exception ex) { logger.LogWarning(ex, "Migration: Devices HardwareTag column"); }
+
+    // Two background sweeps read only *open* alarms every 15-60 s:
+    //   * AlarmCleanupService   -> WHERE IsResolved = 0 AND OccurredAt < ...
+    //   * DeviceSilenceMonitor  -> WHERE IsResolved = 0 AND Title = 'قطع ارسال داده'
+    // AlarmLogs grows for the life of the deployment, so a scan of the whole table every few
+    // seconds becomes the most expensive query in the process. A filtered index holds only the
+    // open rows (usually a few dozen), which keeps both sweeps flat regardless of history size.
+    try
+    {
+        db.Database.ExecuteSqlRaw(@"
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID('AlarmLogs') AND name = 'IX_AlarmLogs_Open')
+    CREATE NONCLUSTERED INDEX IX_AlarmLogs_Open ON AlarmLogs (OccurredAt)
+    INCLUDE (CenterId, DeviceId, Title)
+    WHERE IsResolved = 0;");
+    }
+    catch (Exception ex) { logger.LogWarning(ex, "Migration: AlarmLogs open index"); }
 
     // Create NewsArticles table if missing
     try
@@ -930,6 +1600,174 @@ END");
     }
     catch (Exception ex) { logger.LogWarning(ex, "Migration: calibration columns/audit table"); }
 
+    // Zero-touch key enrolment: the key is issued automatically but stays pending until a
+    // SuperAdmin approves it. ApiKeyApprovedAt is the single "is this meter trusted" bit.
+    try
+    {
+        db.Database.ExecuteSqlRaw(@"
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Devices') AND name = 'ApiKeyApprovedAt')
+    ALTER TABLE Devices ADD ApiKeyApprovedAt datetime2 NULL;
+IF NOT EXISTS (SELECT 1 FROM sys.objects WHERE object_id = OBJECT_ID('DeviceEnrollmentRequests') AND type = 'U')
+BEGIN
+    CREATE TABLE DeviceEnrollmentRequests (
+        Id uniqueidentifier NOT NULL PRIMARY KEY,
+        DeviceId nvarchar(450) NOT NULL,
+        MacAddress nvarchar(64) NULL,
+        ExpectedMac nvarchar(64) NULL,
+        LastMacSeen nvarchar(64) NULL,
+        MacMismatch bit NOT NULL DEFAULT 0,
+        RequestedIp nvarchar(64) NULL,
+        LastIp nvarchar(64) NULL,
+        RequestedAt datetime2 NOT NULL DEFAULT GETUTCDATE(),
+        LastSeenAt datetime2 NOT NULL DEFAULT GETUTCDATE(),
+        PublishCount int NOT NULL DEFAULT 0,
+        VoltageA float NULL,
+        CurrentA float NULL,
+        PowerA float NULL,
+        VoltageB float NULL,
+        CurrentB float NULL,
+        PowerB float NULL,
+        VoltageC float NULL,
+        CurrentC float NULL,
+        PowerC float NULL,
+        Frequency float NULL,
+        Temperature float NULL,
+        TotalPower float NULL,
+        Status nvarchar(20) NOT NULL DEFAULT N'Pending',
+        ReviewedAt datetime2 NULL,
+        ReviewedBy nvarchar(200) NULL,
+        ReviewNote nvarchar(500) NULL
+    );
+    CREATE UNIQUE INDEX IX_DeviceEnrollmentRequests_DeviceId ON DeviceEnrollmentRequests (DeviceId);
+    CREATE INDEX IX_DeviceEnrollmentRequests_Status ON DeviceEnrollmentRequests (Status, RequestedAt);
+END
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Devices') AND name = 'ApiKeyRefreshAt')
+    ALTER TABLE Devices ADD ApiKeyRefreshAt datetime2 NULL;
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Devices') AND name = 'ApiKeyDeliveredAt')
+    ALTER TABLE Devices ADD ApiKeyDeliveredAt datetime2 NULL;
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Devices') AND name = 'ApiKeyConfirmedAt')
+    ALTER TABLE Devices ADD ApiKeyConfirmedAt datetime2 NULL;
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Devices') AND name = 'ApiKeyLastError')
+    ALTER TABLE Devices ADD ApiKeyLastError nvarchar(80) NULL;
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('DeviceEnrollmentRequests') AND name = 'Reason')
+    ALTER TABLE DeviceEnrollmentRequests ADD Reason nvarchar(40) NULL;
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('DeviceEnrollmentRequests') AND name = 'LastAuthError')
+    ALTER TABLE DeviceEnrollmentRequests ADD LastAuthError nvarchar(80) NULL;
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('DeviceEnrollmentRequests') AND name = 'KeyIssuedAt')
+    ALTER TABLE DeviceEnrollmentRequests ADD KeyIssuedAt datetime2 NULL;
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('DeviceEnrollmentRequests') AND name = 'KeyDeliveredAt')
+    ALTER TABLE DeviceEnrollmentRequests ADD KeyDeliveredAt datetime2 NULL;
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('DeviceEnrollmentRequests') AND name = 'KeyConfirmedAt')
+    ALTER TABLE DeviceEnrollmentRequests ADD KeyConfirmedAt datetime2 NULL;");
+    }
+    catch (Exception ex) { logger.LogWarning(ex, "Migration: enrolment approval columns/table"); }
+
+    // ---------------------------------------------------------------------
+    //  Roles & permissions (dynamic RBAC).
+    //  Roles are rows, not enum members: a SuperAdmin can add a role and tick
+    //  its permissions from /roles without a redeploy. The six built-in rows are
+    //  seeded once, and only when they have no permissions yet, so an edit made
+    //  in the UI is never overwritten on the next restart.
+    // ---------------------------------------------------------------------
+    try
+    {
+        newDb.Database.ExecuteSqlRaw(@"
+IF OBJECT_ID('Roles', 'U') IS NULL
+BEGIN
+    CREATE TABLE Roles (
+        Id uniqueidentifier NOT NULL PRIMARY KEY,
+        Code nvarchar(64) NOT NULL,
+        Name nvarchar(100) NOT NULL,
+        Description nvarchar(300) NULL,
+        Rank int NOT NULL DEFAULT 0,
+        IsSystem bit NOT NULL DEFAULT 0,
+        IsCenterScoped bit NOT NULL DEFAULT 1,
+        CreatedAt datetime2 NOT NULL DEFAULT GETUTCDATE(),
+        UpdatedAt datetime2 NULL
+    );
+    CREATE UNIQUE INDEX IX_Roles_Code ON Roles (Code);
+END
+IF OBJECT_ID('RolePermissions', 'U') IS NULL
+BEGIN
+    CREATE TABLE RolePermissions (
+        RoleId uniqueidentifier NOT NULL,
+        Permission nvarchar(80) NOT NULL,
+        CONSTRAINT PK_RolePermissions PRIMARY KEY (RoleId, Permission),
+        CONSTRAINT FK_RolePermissions_Roles FOREIGN KEY (RoleId) REFERENCES Roles(Id) ON DELETE CASCADE
+    );
+END
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Users') AND name = 'RoleCode')
+    ALTER TABLE Users ADD RoleCode nvarchar(64) NULL;");
+    }
+    catch (Exception ex) { logger.LogWarning(ex, "Migration: roles/permissions tables"); }
+
+    try
+    {
+        var seededRoles = newDb.Roles.Include(r => r.Permissions).ToList();
+        foreach (var def in EnergyMonitor.Domain.Security.PermissionCatalog.DefaultRoles)
+        {
+            var role = seededRoles.FirstOrDefault(r => r.Code == def.Code);
+            if (role is null)
+            {
+                role = new EnergyMonitor.Domain.Entities.Role
+                {
+                    Code = def.Code,
+                    Name = def.Name,
+                    Description = def.Description,
+                    Rank = def.Rank,
+                    IsSystem = true,
+                    IsCenterScoped = def.IsCenterScoped
+                };
+                newDb.Roles.Add(role);
+                seededRoles.Add(role);
+            }
+
+            // Never touch a role that already has permissions: the UI is the owner.
+            if (role.Permissions.Count == 0)
+            {
+                foreach (var code in def.Permissions.Distinct(StringComparer.Ordinal))
+                    role.Permissions.Add(new EnergyMonitor.Domain.Entities.RolePermission
+                    {
+                        RoleId = role.Id,
+                        Permission = code
+                    });
+            }
+        }
+        newDb.SaveChanges();
+
+        // Bring legacy rows onto the new field. Only enum-named values are copied so the
+        // foreign key can never be violated by an unknown historical string.
+        var roleCodes = newDb.Roles.Select(r => r.Code).ToList();
+        var pending = newDb.Users.Where(u => u.RoleCode == null || u.RoleCode == "").ToList();
+        var changed = 0;
+        foreach (var u in pending)
+        {
+            var legacy = u.Role.ToString();
+            if (roleCodes.Contains(legacy))
+            {
+                u.RoleCode = legacy;
+                changed++;
+            }
+        }
+        if (changed > 0) newDb.SaveChanges();
+
+        try
+        {
+            newDb.Database.ExecuteSqlRaw(@"
+IF NOT EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name = 'FK_Users_Roles_RoleCode')
+BEGIN
+    ALTER TABLE Users ADD CONSTRAINT FK_Users_Roles_RoleCode
+        FOREIGN KEY (RoleCode) REFERENCES Roles(Code);
+END");
+        }
+        catch (Exception ex) { logger.LogWarning(ex, "Migration: Users.RoleCode FK"); }
+
+        logger.LogInformation("Roles: {Count} role(s) available, {Users} user(s) linked to a role",
+            seededRoles.Count, newDb.Users.Count(u => u.RoleCode != null && u.RoleCode != ""));
+    }
+    catch (Exception ex) { logger.LogWarning(ex, "Seed: roles/permissions"); }
+
+
     // Create TieredRates table + add Demand columns to Tariffs
     try
     {
@@ -968,7 +1806,12 @@ IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Users') AN
     }
     catch (Exception ex) { logger.LogWarning(ex, "Migration: Users columns"); }
 
-    // Create ConsumerTypes table + seed default types
+    // Create ConsumerTypes table + seed default types.
+    //
+    // The seed INSERT must NOT live inside the CREATE TABLE guard: on this database the
+    // table had already been created by EnsureCreated(), so the guard was false forever and
+    // the table stayed empty (Automatic mode then silently did nothing). The table creation
+    // and the row seeding are therefore two independent, idempotent blocks.
     try
     {
         db.Database.ExecuteSqlRaw(@"
@@ -986,21 +1829,36 @@ BEGIN
         IsActive bit NOT NULL DEFAULT 1,
         CreatedAt datetime2 NOT NULL DEFAULT GETUTCDATE()
     );
-    INSERT INTO ConsumerTypes (Code, Name, Category, BillingModel, HasTOU, HasTieredRates, SortOrder) VALUES
-        ('1', N'خانگی', 'Residential', 'Tiered', 0, 1, 1),
-        ('2', N'تجاری', 'Commercial', 'TOU', 1, 0, 2),
-        ('4-ALEF', N'صنعتی ۴-الف (قدرت زیر ۱MW)', 'Industrial', 'TOU', 1, 0, 3),
-        ('4-BE', N'صنعتی ۴-ب', 'Industrial', 'TOU', 1, 0, 4),
-        ('4-JIM', N'صنعتی ۴-ج', 'Industrial', 'TOU', 1, 0, 5),
-        ('4-DAL', N'صنعتی ۴-د (فولاد/مس/پتروشیمی)', 'Industrial', 'TOU', 1, 0, 6),
-        ('4-HE', N'صنعتی ۴-ه', 'Industrial', 'TOU', 1, 0, 7),
-        ('3', N'کشاورزی', 'Agricultural', 'TOU', 1, 0, 8),
-        ('OTHER', N'سایر', 'Other', 'Flat', 0, 0, 9);
 END");
     }
     catch (Exception ex) { logger.LogWarning(ex, "Migration: ConsumerTypes table"); }
 
-    // Create YearlyBaseRates table + seed 1405
+    try
+    {
+        db.Database.ExecuteSqlRaw(@"
+IF NOT EXISTS (SELECT 1 FROM ConsumerTypes WHERE Code = '1')
+    INSERT INTO ConsumerTypes (Code, Name, Category, BillingModel, HasTOU, HasTieredRates, SortOrder) VALUES ('1', N'خانگی', 'Residential', 'Tiered', 0, 1, 1);
+IF NOT EXISTS (SELECT 1 FROM ConsumerTypes WHERE Code = '2')
+    INSERT INTO ConsumerTypes (Code, Name, Category, BillingModel, HasTOU, HasTieredRates, SortOrder) VALUES ('2', N'تجاری', 'Commercial', 'TOU', 1, 0, 2);
+IF NOT EXISTS (SELECT 1 FROM ConsumerTypes WHERE Code = '4-ALEF')
+    INSERT INTO ConsumerTypes (Code, Name, Category, BillingModel, HasTOU, HasTieredRates, SortOrder) VALUES ('4-ALEF', N'صنعتی ۴-الف (قدرت زیر ۱MW)', 'Industrial', 'TOU', 1, 0, 3);
+IF NOT EXISTS (SELECT 1 FROM ConsumerTypes WHERE Code = '4-BE')
+    INSERT INTO ConsumerTypes (Code, Name, Category, BillingModel, HasTOU, HasTieredRates, SortOrder) VALUES ('4-BE', N'صنعتی ۴-ب', 'Industrial', 'TOU', 1, 0, 4);
+IF NOT EXISTS (SELECT 1 FROM ConsumerTypes WHERE Code = '4-JIM')
+    INSERT INTO ConsumerTypes (Code, Name, Category, BillingModel, HasTOU, HasTieredRates, SortOrder) VALUES ('4-JIM', N'صنعتی ۴-ج', 'Industrial', 'TOU', 1, 0, 5);
+IF NOT EXISTS (SELECT 1 FROM ConsumerTypes WHERE Code = '4-DAL')
+    INSERT INTO ConsumerTypes (Code, Name, Category, BillingModel, HasTOU, HasTieredRates, SortOrder) VALUES ('4-DAL', N'صنعتی ۴-د (فولاد/مس/پتروشیمی)', 'Industrial', 'TOU', 1, 0, 6);
+IF NOT EXISTS (SELECT 1 FROM ConsumerTypes WHERE Code = '4-HE')
+    INSERT INTO ConsumerTypes (Code, Name, Category, BillingModel, HasTOU, HasTieredRates, SortOrder) VALUES ('4-HE', N'صنعتی ۴-ه', 'Industrial', 'TOU', 1, 0, 7);
+IF NOT EXISTS (SELECT 1 FROM ConsumerTypes WHERE Code = '3')
+    INSERT INTO ConsumerTypes (Code, Name, Category, BillingModel, HasTOU, HasTieredRates, SortOrder) VALUES ('3', N'کشاورزی', 'Agricultural', 'TOU', 1, 0, 8);
+IF NOT EXISTS (SELECT 1 FROM ConsumerTypes WHERE Code = 'OTHER')
+    INSERT INTO ConsumerTypes (Code, Name, Category, BillingModel, HasTOU, HasTieredRates, SortOrder) VALUES ('OTHER', N'سایر', 'Other', 'Flat', 0, 0, 9);");
+    }
+    catch (Exception ex) { logger.LogWarning(ex, "Seed: ConsumerTypes rows"); }
+
+    // Create YearlyBaseRates table + seed 1405. Same split as above: the INSERT is not
+    // allowed to depend on whether the table was created in this run.
     try
     {
         db.Database.ExecuteSqlRaw(@"
@@ -1015,11 +1873,18 @@ BEGIN
         IsActive bit NOT NULL DEFAULT 1,
         CreatedAt datetime2 NOT NULL DEFAULT GETUTCDATE()
     );
-    INSERT INTO YearlyBaseRates ([Year], BaseRatePerKwh, SourceDocument, Description) VALUES
-        (1405, 14420, N'ابلاغیه ۱۴۰۴/۱۱۰۴۱۵/۱۰۰', N'متوسط نرخ قراردادهای تبدیل انرژی (ECA) سال ۱۴۰۵');
 END");
     }
     catch (Exception ex) { logger.LogWarning(ex, "Migration: YearlyBaseRates table"); }
+
+    try
+    {
+        db.Database.ExecuteSqlRaw(@"
+IF NOT EXISTS (SELECT 1 FROM YearlyBaseRates WHERE [Year] = 1405)
+    INSERT INTO YearlyBaseRates ([Year], BaseRatePerKwh, SourceDocument, Description) VALUES
+        (1405, 14420, N'ابلاغیه ۱۴۰۵ (هزینه تأمین برق خانگی ۱۳۲۵۶ / ECA ۱۴۴۲۰ ریال)', N'نرخ تبدیل انرژی (ECA) و هزینه تأمین برق سال ۱۴۰۵');");
+    }
+    catch (Exception ex) { logger.LogWarning(ex, "Seed: YearlyBaseRates 1405"); }
 
     // Create ConsumerTypeYearlyConfigs table + seed 1405 configs
     try
@@ -1072,26 +1937,52 @@ END");
     }
     catch (Exception ex) { logger.LogWarning(ex, "Migration: ConsumerTypeYearlyConfigs table"); }
 
-    // Seed 1405 configs for default types
+    // Seed 1405 configs for default types.
+    //
+    // Each row is guarded on its own (Code, Year). The previous version guarded on a single
+    // code and then inserted all rows, so on a database that already had the residential
+    // row it either skipped everything or (if the guard code was the missing one) created a
+    // duplicate residential row. Per-row guards are the only safe form on a live database.
     try
     {
         db.Database.ExecuteSqlRaw(@"
 IF NOT EXISTS (SELECT 1 FROM ConsumerTypeYearlyConfigs WHERE ConsumerTypeCode = '4-ALEF' AND [Year] = 1405)
-BEGIN
-    INSERT INTO ConsumerTypeYearlyConfigs (Id, ConsumerTypeCode, [Year], EcaCoefficient, MonthlyFixedFee, Article16Enabled, Article16Percent)
-    VALUES
-        (NEWID(), '4-ALEF', 1405, 0.25, 121279, 0, 0),
-        (NEWID(), '4-DAL',  1405, 1.62, 121279, 1, 4),
-        (NEWID(), '4-BE',   1405, 0.58, 121279, 0, 0),
-        (NEWID(), '4-JIM',  1405, 0.70, 121279, 0, 0),
-        (NEWID(), '4-HE',   1405, 2.00, 121279, 1, 4),
-        (NEWID(), '1',      1405, 1.00, 0,      0, 0),
-        (NEWID(), '2',      1405, 1.20, 50000,  0, 0),
-        (NEWID(), '3',      1405, 0.50, 20000,  0, 0),
-        (NEWID(), 'OTHER',  1405, 1.00, 50000,  0, 0);
-END");
+    INSERT INTO ConsumerTypeYearlyConfigs (Id, ConsumerTypeCode, [Year], EcaCoefficient, MonthlyFixedFee, Article16Enabled, Article16Percent) VALUES (NEWID(), '4-ALEF', 1405, 0.25, 121279, 0, 0);
+IF NOT EXISTS (SELECT 1 FROM ConsumerTypeYearlyConfigs WHERE ConsumerTypeCode = '4-DAL' AND [Year] = 1405)
+    INSERT INTO ConsumerTypeYearlyConfigs (Id, ConsumerTypeCode, [Year], EcaCoefficient, MonthlyFixedFee, Article16Enabled, Article16Percent) VALUES (NEWID(), '4-DAL', 1405, 1.62, 121279, 1, 4);
+IF NOT EXISTS (SELECT 1 FROM ConsumerTypeYearlyConfigs WHERE ConsumerTypeCode = '4-BE' AND [Year] = 1405)
+    INSERT INTO ConsumerTypeYearlyConfigs (Id, ConsumerTypeCode, [Year], EcaCoefficient, MonthlyFixedFee, Article16Enabled, Article16Percent) VALUES (NEWID(), '4-BE', 1405, 0.58, 121279, 0, 0);
+IF NOT EXISTS (SELECT 1 FROM ConsumerTypeYearlyConfigs WHERE ConsumerTypeCode = '4-JIM' AND [Year] = 1405)
+    INSERT INTO ConsumerTypeYearlyConfigs (Id, ConsumerTypeCode, [Year], EcaCoefficient, MonthlyFixedFee, Article16Enabled, Article16Percent) VALUES (NEWID(), '4-JIM', 1405, 0.70, 121279, 0, 0);
+IF NOT EXISTS (SELECT 1 FROM ConsumerTypeYearlyConfigs WHERE ConsumerTypeCode = '4-HE' AND [Year] = 1405)
+    INSERT INTO ConsumerTypeYearlyConfigs (Id, ConsumerTypeCode, [Year], EcaCoefficient, MonthlyFixedFee, Article16Enabled, Article16Percent) VALUES (NEWID(), '4-HE', 1405, 2.00, 121279, 1, 4);
+IF NOT EXISTS (SELECT 1 FROM ConsumerTypeYearlyConfigs WHERE ConsumerTypeCode = '1' AND [Year] = 1405)
+    INSERT INTO ConsumerTypeYearlyConfigs (Id, ConsumerTypeCode, [Year], EcaCoefficient, MonthlyFixedFee, Article16Enabled, Article16Percent) VALUES (NEWID(), '1', 1405, 1.00, 16508, 0, 0);
+IF NOT EXISTS (SELECT 1 FROM ConsumerTypeYearlyConfigs WHERE ConsumerTypeCode = '2' AND [Year] = 1405)
+    INSERT INTO ConsumerTypeYearlyConfigs (Id, ConsumerTypeCode, [Year], EcaCoefficient, MonthlyFixedFee, Article16Enabled, Article16Percent) VALUES (NEWID(), '2', 1405, 1.20, 50000, 0, 0);
+IF NOT EXISTS (SELECT 1 FROM ConsumerTypeYearlyConfigs WHERE ConsumerTypeCode = '3' AND [Year] = 1405)
+    INSERT INTO ConsumerTypeYearlyConfigs (Id, ConsumerTypeCode, [Year], EcaCoefficient, MonthlyFixedFee, Article16Enabled, Article16Percent) VALUES (NEWID(), '3', 1405, 0.50, 20000, 0, 0);
+IF NOT EXISTS (SELECT 1 FROM ConsumerTypeYearlyConfigs WHERE ConsumerTypeCode = 'OTHER' AND [Year] = 1405)
+    INSERT INTO ConsumerTypeYearlyConfigs (Id, ConsumerTypeCode, [Year], EcaCoefficient, MonthlyFixedFee, Article16Enabled, Article16Percent) VALUES (NEWID(), 'OTHER', 1405, 1.00, 50000, 0, 0);");
     }
     catch (Exception ex) { logger.LogWarning(ex, "Migration: Seed 1405 configs"); }
+
+    // Repair the residential 1405 config row even if it was seeded by an older build with
+    // MonthlyFixedFee = 0. The official آبونمان for a customer below 30 kW is 16,508 ریال.
+    try
+    {
+        db.Database.ExecuteSqlRaw(@"
+UPDATE ConsumerTypeYearlyConfigs
+   SET MonthlyFixedFee = 16508
+ WHERE ConsumerTypeCode = '1' AND [Year] = 1405
+   AND (MonthlyFixedFee IS NULL OR MonthlyFixedFee = 0);
+
+UPDATE ConsumerTypeYearlyConfigs
+   SET ConsumptionPatternKWh = 200
+ WHERE ConsumerTypeCode = '1' AND [Year] = 1405
+   AND (ConsumptionPatternKWh IS NULL OR ConsumptionPatternKWh <= 0);");
+    }
+    catch (Exception ex) { logger.LogWarning(ex, "Repair: residential 1405 config"); }
 
     // Add new columns to Tariffs
     try
@@ -1131,7 +2022,9 @@ IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Centers') 
 BEGIN
     ALTER TABLE Centers ADD ConsumerTypeCode nvarchar(20) NULL;
     ALTER TABLE Centers ADD ContractCapacityMW decimal(10,4) NULL;
-END");
+END
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Centers') AND name = 'ResidentialRegionCode')
+    ALTER TABLE Centers ADD ResidentialRegionCode nvarchar(10) NULL;");
     }
     catch (Exception ex) { logger.LogWarning(ex, "Migration: Centers new columns"); }
 
@@ -1388,7 +2281,10 @@ END");
 
     // Add SupplyCostPerKwh to YearlyBaseRates
     try { db.Database.ExecuteSqlRaw("IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('YearlyBaseRates') AND name = 'SupplyCostPerKwh') EXEC('ALTER TABLE YearlyBaseRates ADD SupplyCostPerKwh decimal(14,2) NOT NULL DEFAULT 0')"); } catch (Exception ex) { logger.LogWarning(ex, "Migration: YearlyBaseRates ADD SupplyCostPerKwh"); }
-    try { db.Database.ExecuteSqlRaw("UPDATE YearlyBaseRates SET SupplyCostPerKwh = 9537 WHERE [Year] = 1405"); } catch (Exception ex) { logger.LogWarning(ex, "Migration: YearlyBaseRates UPDATE SupplyCostPerKwh"); }
+    // Official 1405 numbers: cost of supply (هزینه تأمین برق) = 13,256 ریال/kWh for
+    // residential, while the energy conversion rate (ECA) = 14,420 ریال/kWh. The old
+    // value (9,537) was the 1404 supply cost and made every residential invoice ~39% low.
+    try { db.Database.ExecuteSqlRaw("UPDATE YearlyBaseRates SET SupplyCostPerKwh = 13256, BaseRatePerKwh = 14420 WHERE [Year] = 1405"); } catch (Exception ex) { logger.LogWarning(ex, "Migration: YearlyBaseRates UPDATE SupplyCostPerKwh"); }
 
     // Add Coefficient to ConsumerTypeTieredRates
     try { db.Database.ExecuteSqlRaw("IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('ConsumerTypeTieredRates') AND name = 'Coefficient') EXEC('ALTER TABLE ConsumerTypeTieredRates ADD Coefficient decimal(10,4) NULL')"); } catch (Exception ex) { logger.LogWarning(ex, "Migration: ConsumerTypeTieredRates ADD Coefficient"); }
@@ -1477,6 +2373,10 @@ ALTER TABLE [{table}] ALTER COLUMN [{col}] {type} {nullable};";
     AlterCol("DeviceConfigs", "FreqMaxThreshold", "decimal(5,2)");
     AlterCol("DeviceConfigs", "HighPowerThreshold", "decimal(12,2)");
     AlterCol("DeviceConfigs", "TemperatureThreshold", "decimal(10,2)");
+    // TempOffsetC is a decimal property. Creating it as float makes EF ask SqlDataReader
+    // for a Decimal and receive a Double: InvalidCastException on every DeviceConfigs read,
+    // which turned /api/dashboard/fulldata/<id> into a 500 while publishes were fine.
+    AlterCol("DeviceConfigs", "TempOffsetC", "decimal(10,2)");
     AlterCol("AlarmLogs", "Value", "decimal(14,4)", notNull: false);
     AlterCol("EnergyLimits", "MaxValue", "decimal(14,4)");
     AlterCol("EnergyLimits", "AlertThresholdPercent", "decimal(5,2)");
@@ -1559,12 +2459,314 @@ ALTER TABLE [{table}] ALTER COLUMN [{col}] {type} {nullable};";
         }
     }
     catch (Exception ex) { logger.LogWarning(ex, "Seed admin user 09166912537 failed"); }
+
+    // ---- Versioned upgrades -----------------------------------------------------------
+    // Everything above is the historical, idempotent baseline (version 1). Changes from now
+    // on are numbered steps that run once per database and are recorded in dbo.SchemaVersions,
+    // so "which schema is this DB on?" is one log line instead of a manual inspection.
+    // A failed step is logged and retried on the next start; it is never marked applied.
+    try
+    {
+        SchemaUpgradeRunner.EnsureLedger(db, logger);
+
+        // v2 — PersianTimestamp was created as nvarchar(max); a 19-character display string
+        // in an unbounded column prevents index use and bloats every row. Guarded so a
+        // database that already has the narrower type is a no-op.
+        //
+        // The baseline created the column with DEFAULT N'', and a default constraint blocks
+        // ALTER COLUMN ("one or more objects access this column"). The constraint name is
+        // system-generated, so it is looked up and dropped by name, then put back with the
+        // same name — otherwise inserts that omit the column would start failing.
+        SchemaUpgradeRunner.Apply(db, logger, 2, "persian-timestamp-width", @"
+IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.EnergySnapshots') AND name = 'PersianTimestamp')
+BEGIN
+    UPDATE dbo.EnergySnapshots SET PersianTimestamp = LEFT(PersianTimestamp, 32) WHERE LEN(PersianTimestamp) > 32;
+
+    DECLARE @dfSnap sysname;
+    SELECT @dfSnap = dc.name
+      FROM sys.default_constraints dc
+      JOIN sys.columns c ON c.object_id = dc.parent_object_id AND c.column_id = dc.parent_column_id
+     WHERE dc.parent_object_id = OBJECT_ID('dbo.EnergySnapshots') AND c.name = 'PersianTimestamp';
+    IF @dfSnap IS NOT NULL EXEC('ALTER TABLE dbo.EnergySnapshots DROP CONSTRAINT [' + @dfSnap + ']');
+    ALTER TABLE dbo.EnergySnapshots ALTER COLUMN PersianTimestamp nvarchar(32) NOT NULL;
+    IF @dfSnap IS NOT NULL EXEC('ALTER TABLE dbo.EnergySnapshots ADD CONSTRAINT [' + @dfSnap + '] DEFAULT N'''' FOR PersianTimestamp');
+END
+IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.EnergyConsumptions') AND name = 'PersianTimestamp')
+BEGIN
+    UPDATE dbo.EnergyConsumptions SET PersianTimestamp = LEFT(PersianTimestamp, 32) WHERE LEN(PersianTimestamp) > 32;
+
+    DECLARE @dfUse sysname;
+    SELECT @dfUse = dc.name
+      FROM sys.default_constraints dc
+      JOIN sys.columns c ON c.object_id = dc.parent_object_id AND c.column_id = dc.parent_column_id
+     WHERE dc.parent_object_id = OBJECT_ID('dbo.EnergyConsumptions') AND c.name = 'PersianTimestamp';
+    IF @dfUse IS NOT NULL EXEC('ALTER TABLE dbo.EnergyConsumptions DROP CONSTRAINT [' + @dfUse + ']');
+    ALTER TABLE dbo.EnergyConsumptions ALTER COLUMN PersianTimestamp nvarchar(32) NOT NULL;
+    IF @dfUse IS NOT NULL EXEC('ALTER TABLE dbo.EnergyConsumptions ADD CONSTRAINT [' + @dfUse + '] DEFAULT N'''' FOR PersianTimestamp');
+END");
+
+        // v3 — demand and power-factor billing scan a whole month of 15-second snapshots and
+        // only need the electrical columns. Without a covering index every row costs a key
+        // lookup into the clustered table. Added as a separate index on purpose: dropping and
+        // recreating the unique (DeviceId, Timestamp) index would briefly remove the
+        // duplicate guard that keeps double-counted energy out of the database.
+        SchemaUpgradeRunner.Apply(db, logger, 3, "snapshot-electrical-covering-index", @"
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID('dbo.EnergySnapshots') AND name = 'IX_EnergySnapshots_Device_Range')
+BEGIN
+    CREATE NONCLUSTERED INDEX IX_EnergySnapshots_Device_Range
+        ON dbo.EnergySnapshots (DeviceId, [Timestamp])
+        INCLUDE (VoltageA, CurrentA, PowerA, PfA,
+                 VoltageB, CurrentB, PowerB, PfB,
+                 VoltageC, CurrentC, PowerC, PfC);
+END");
+
+        // v4 — liveness used to be judged by "last publish", which a device with dead PZEMs
+        // keeps refreshing every 15 s while storing nothing. The silence alarm needs the last
+        // *measurement*; backfill it once from the snapshot table so existing meters do not all
+        // alarm on the first sweep after the upgrade.
+        //
+        // The ALTER and the UPDATE are separate batches: SQL Server compiles a batch as a
+        // unit, so referencing LastMeasurementAt in the same batch that adds it fails with
+        // "Invalid column name" and the step never applies (that is what happened in
+        // production and left the device endpoints at 500).
+        SchemaUpgradeRunner.Apply(db, logger, 4, "device-last-measurement", @"
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.Devices') AND name = 'LastMeasurementAt')
+    ALTER TABLE dbo.Devices ADD LastMeasurementAt datetime2 NULL;", @"
+UPDATE d
+   SET LastMeasurementAt = ISNULL(
+        (SELECT MAX(s.[Timestamp]) FROM dbo.EnergySnapshots s WHERE s.DeviceId = d.DeviceId),
+        d.LastSeenAt)
+  FROM dbo.Devices d
+ WHERE d.LastMeasurementAt IS NULL;");
+
+        // v5 — ambient temperature used to exist only inside a phase snapshot. A meter
+        // whose PZEMs are not powered writes no snapshot at all, so its perfectly valid
+        // NTC reading never reached the panel. Keep the last temperature on the device
+        // row (it is not billing data) and backfill it once from the newest snapshot.
+        SchemaUpgradeRunner.Apply(db, logger, 5, "device-last-temperature", @"
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.Devices') AND name = 'LastTemperatureC')
+    ALTER TABLE dbo.Devices ADD LastTemperatureC decimal(9,2) NULL;", @"
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.Devices') AND name = 'LastTemperatureAt')
+    ALTER TABLE dbo.Devices ADD LastTemperatureAt datetime2 NULL;", @"
+UPDATE d
+   SET LastTemperatureC = s.Temperature,
+       LastTemperatureAt = s.[Timestamp]
+  FROM dbo.Devices d
+ CROSS APPLY (SELECT TOP 1 [Timestamp], Temperature
+                FROM dbo.EnergySnapshots
+               WHERE DeviceId = d.DeviceId
+               ORDER BY [Timestamp] DESC) s
+ WHERE d.LastTemperatureC IS NULL
+   AND s.Temperature > -50 AND s.Temperature < 150 AND s.Temperature <> 0;");
+
+        // v6 — dbo.Tariffs was created by EnsureCreated() with every string column as
+        // nvarchar(max). Fourteen LOB columns, plus columns added and dropped in place by the
+        // baseline blocks, left the table's physical row metadata larger than the 8060-byte
+        // limit, so *every* INSERT failed with "Cannot create a row of size 8107 which is
+        // greater than the allowable maximum row size of 8060" — even with empty strings —
+        // and the panel answered POST /api/v2/tariffs with 500. Two repairs: give each column
+        // the width the entity actually needs, then rebuild the table so the stored row
+        // matches the catalog. The guards make both steps no-ops on a correctly created table.
+        SchemaUpgradeRunner.Apply(db, logger, 6, "tariffs-row-size-repair", @"
+IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.Tariffs') AND name = 'Name' AND max_length = -1)
+    ALTER TABLE dbo.Tariffs ALTER COLUMN Name nvarchar(200) NOT NULL;
+IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.Tariffs') AND name = 'Description' AND max_length = -1)
+    ALTER TABLE dbo.Tariffs ALTER COLUMN Description nvarchar(500) NULL;
+IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.Tariffs') AND name = 'SummerOffPeakStart' AND max_length = -1)
+    ALTER TABLE dbo.Tariffs ALTER COLUMN SummerOffPeakStart nvarchar(5) NOT NULL;
+IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.Tariffs') AND name = 'SummerOffPeakEnd' AND max_length = -1)
+    ALTER TABLE dbo.Tariffs ALTER COLUMN SummerOffPeakEnd nvarchar(5) NOT NULL;
+IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.Tariffs') AND name = 'SummerMidPeakStart' AND max_length = -1)
+    ALTER TABLE dbo.Tariffs ALTER COLUMN SummerMidPeakStart nvarchar(5) NOT NULL;
+IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.Tariffs') AND name = 'SummerMidPeakEnd' AND max_length = -1)
+    ALTER TABLE dbo.Tariffs ALTER COLUMN SummerMidPeakEnd nvarchar(5) NOT NULL;
+IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.Tariffs') AND name = 'SummerPeakStart' AND max_length = -1)
+    ALTER TABLE dbo.Tariffs ALTER COLUMN SummerPeakStart nvarchar(5) NOT NULL;
+IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.Tariffs') AND name = 'SummerPeakEnd' AND max_length = -1)
+    ALTER TABLE dbo.Tariffs ALTER COLUMN SummerPeakEnd nvarchar(5) NOT NULL;
+IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.Tariffs') AND name = 'WinterOffPeakStart' AND max_length = -1)
+    ALTER TABLE dbo.Tariffs ALTER COLUMN WinterOffPeakStart nvarchar(5) NOT NULL;
+IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.Tariffs') AND name = 'WinterOffPeakEnd' AND max_length = -1)
+    ALTER TABLE dbo.Tariffs ALTER COLUMN WinterOffPeakEnd nvarchar(5) NOT NULL;
+IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.Tariffs') AND name = 'WinterMidPeakStart' AND max_length = -1)
+    ALTER TABLE dbo.Tariffs ALTER COLUMN WinterMidPeakStart nvarchar(5) NOT NULL;
+IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.Tariffs') AND name = 'WinterMidPeakEnd' AND max_length = -1)
+    ALTER TABLE dbo.Tariffs ALTER COLUMN WinterMidPeakEnd nvarchar(5) NOT NULL;
+IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.Tariffs') AND name = 'WinterPeakStart' AND max_length = -1)
+    ALTER TABLE dbo.Tariffs ALTER COLUMN WinterPeakStart nvarchar(5) NOT NULL;
+IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.Tariffs') AND name = 'WinterPeakEnd' AND max_length = -1)
+    ALTER TABLE dbo.Tariffs ALTER COLUMN WinterPeakEnd nvarchar(5) NOT NULL;", @"
+-- The REBUILD is the part that actually clears the stale row size; the ALTERs above only
+-- stop the row from growing again. Tariffs is a small configuration table, so this is cheap.
+ALTER TABLE dbo.Tariffs REBUILD;");
+
+        // v7 — Official residential (خانگی) tariff tables for 1405.
+        //
+        // The circular is a family of tables selected by region + season + consumption
+        // bracket, not one flat ladder. Storing them as rows makes the invoice calculation
+        // data-driven and lets the panel show exactly which table produced each line.
+        //
+        // 1405 base numbers (ریال):
+        //   هزینه تأمین برق = 13,256 /kWh      ECA = 14,420 /kWh
+        //   آبونمان < 30 kW = 16,508 /month
+        // Normal region pattern: 200 kWh in cold months, 300 kWh in hot months
+        // (Khordad–Shahrivar). Hot regions 1–4 have their own, higher patterns.
+        SchemaUpgradeRunner.Apply(db, logger, 7, "residential-tariff-bands-1405", @"
+IF NOT EXISTS (SELECT 1 FROM sys.objects WHERE object_id = OBJECT_ID('dbo.ResidentialTariffBands') AND type = 'U')
+BEGIN
+    CREATE TABLE dbo.ResidentialTariffBands (
+        Id uniqueidentifier NOT NULL PRIMARY KEY,
+        [Year] int NOT NULL,
+        RegionCode nvarchar(10) NOT NULL,
+        Season nvarchar(10) NOT NULL,
+        Scenario nvarchar(20) NOT NULL,
+        PatternFromKWh decimal(10,2) NOT NULL DEFAULT 0,
+        PatternToKWh decimal(10,2) NOT NULL DEFAULT 0,
+        BandFromKWh decimal(10,2) NOT NULL DEFAULT 0,
+        BandToKWh decimal(10,2) NOT NULL DEFAULT 0,
+        Coefficient decimal(10,4) NOT NULL DEFAULT 0,
+        TariffFactor decimal(10,4) NOT NULL DEFAULT 1,
+        SortOrder int NOT NULL DEFAULT 0,
+        SourceDocument nvarchar(500) NULL,
+        Description nvarchar(1000) NULL
+    );
+    CREATE INDEX IX_ResidentialTariffBands_Year_Region_Season
+        ON dbo.ResidentialTariffBands ([Year], RegionCode, Season, Scenario, SortOrder);
+END", @"
+IF NOT EXISTS (SELECT 1 FROM dbo.ResidentialTariffBands WHERE [Year] = 1405)
+INSERT INTO dbo.ResidentialTariffBands
+    (Id, [Year], RegionCode, Season, Scenario, PatternFromKWh, PatternToKWh,
+     BandFromKWh, BandToKWh, Coefficient, TariffFactor, SortOrder, SourceDocument, Description)
+SELECT NEWID(), v.* FROM (VALUES
+    -- ── منطقه عادی، ماه سرد، در الگو (تا ۲۰۰ kWh) ─────────────────────────────
+    (1405, N'NORMAL', N'Cold', N'WithinPattern', 0, 200,   0, 100, 0.1460, 1, 1, N'تعرفه ۱۴۰۵ - خانگی - عادی/غیرگرم', N'پله اول: ۰ تا ۱۰۰ kWh'),
+    (1405, N'NORMAL', N'Cold', N'WithinPattern', 0, 200, 100, 200, 0.1700, 1, 2, N'تعرفه ۱۴۰۵ - خانگی - عادی/غیرگرم', N'پله دوم: مازاد ۱۰۰ تا ۲۰۰ kWh'),
+    (1405, N'NORMAL', N'Cold', N'WithinPattern', 0, 200, 200, 300, 0.3650, 1, 3, N'تعرفه ۱۴۰۵ - خانگی - عادی/غیرگرم', N'پله سوم: مازاد ۲۰۰ تا ۳۰۰ kWh'),
+    -- ── منطقه عادی، ماه سرد، پرمصرف ۲۰۰ تا ۳۰۰ ───────────────────────────────
+    (1405, N'NORMAL', N'Cold', N'OverPattern', 200, 300,   0, 200, 0.5000, 0.61, 1, N'تعرفه ۱۴۰۵ - خانگی - پرمصرف ۲۰۰ تا ۳۰۰', N'کل مصرف ۰ تا ۲۰۰ با ضریب ۰.۵ و ضریب اعمال ۰.۶۱'),
+    (1405, N'NORMAL', N'Cold', N'OverPattern', 200, 300, 200, 300, 1.5000, 1.00, 2, N'تعرفه ۱۴۰۵ - خانگی - پرمصرف ۲۰۰ تا ۳۰۰', N'مازاد ۲۰۰ تا ۳۰۰ با ضریب ۱.۵'),
+    -- ── منطقه عادی، ماه سرد، پرمصرف بیش از ۳۰۰ ───────────────────────────────
+    (1405, N'NORMAL', N'Cold', N'OverPattern', 300, 0,   0, 200, 0.5000, 1, 1, N'تعرفه ۱۴۰۵ - خانگی - پرمصرف بیش از ۳۰۰', N'کل مصرف ۰ تا ۲۰۰ با ضریب ۰.۵'),
+    (1405, N'NORMAL', N'Cold', N'OverPattern', 300, 0, 200, 300, 1.5000, 1, 2, N'تعرفه ۱۴۰۵ - خانگی - پرمصرف بیش از ۳۰۰', N'مازاد ۲۰۰ تا ۳۰۰ با ضریب ۱.۵'),
+    (1405, N'NORMAL', N'Cold', N'OverPattern', 300, 0, 300, 500, 2.5000, 1, 3, N'تعرفه ۱۴۰۵ - خانگی - پرمصرف بیش از ۳۰۰', N'مازاد ۳۰۰ تا ۵۰۰ با ضریب ۲.۵'),
+    (1405, N'NORMAL', N'Cold', N'OverPattern', 300, 0, 500,   0, 5.0000, 1, 4, N'تعرفه ۱۴۰۵ - خانگی - پرمصرف بیش از ۳۰۰', N'مازاد ۵۰۰ به بالا با ضریب ۵'),
+    -- ── منطقه عادی، ماه گرم (خرداد تا شهریور)، در الگو (تا ۳۰۰ kWh) ────────────
+    (1405, N'NORMAL', N'Hot', N'WithinPattern', 0, 300,   0, 100, 0.1460, 1, 1, N'تعرفه ۱۴۰۵ - خانگی - عادی/گرم', N'پله اول: ۰ تا ۱۰۰ kWh'),
+    (1405, N'NORMAL', N'Hot', N'WithinPattern', 0, 300, 100, 200, 0.1700, 1, 2, N'تعرفه ۱۴۰۵ - خانگی - عادی/گرم', N'پله دوم: مازاد ۱۰۰ تا ۲۰۰ kWh'),
+    (1405, N'NORMAL', N'Hot', N'WithinPattern', 0, 300, 200, 300, 0.3650, 1, 3, N'تعرفه ۱۴۰۵ - خانگی - عادی/گرم', N'پله سوم: مازاد ۲۰۰ تا ۳۰۰ kWh'),
+    -- ── منطقه عادی، ماه گرم، پرمصرف بیش از ۳۰۰ ───────────────────────────────
+    (1405, N'NORMAL', N'Hot', N'OverPattern', 300, 0,   0, 200, 0.5000, 1, 1, N'تعرفه ۱۴۰۵ - خانگی - عادی/گرم - پرمصرف', N'کل مصرف ۰ تا ۲۰۰ با ضریب ۰.۵'),
+    (1405, N'NORMAL', N'Hot', N'OverPattern', 300, 0, 200, 300, 1.5000, 1, 2, N'تعرفه ۱۴۰۵ - خانگی - عادی/گرم - پرمصرف', N'مازاد ۲۰۰ تا ۳۰۰ با ضریب ۱.۵'),
+    (1405, N'NORMAL', N'Hot', N'OverPattern', 300, 0, 300, 500, 2.5000, 1, 3, N'تعرفه ۱۴۰۵ - خانگی - عادی/گرم - پرمصرف', N'مازاد ۳۰۰ تا ۵۰۰ با ضریب ۲.۵'),
+    (1405, N'NORMAL', N'Hot', N'OverPattern', 300, 0, 500,   0, 5.0000, 1, 4, N'تعرفه ۱۴۰۵ - خانگی - عادی/گرم - پرمصرف', N'مازاد ۵۰۰ به بالا با ضریب ۵'),
+    -- ── گرمسیر ۱، ماه گرم، در الگو (تا ۲۵۰۰ kWh) ─────────────────────────────
+    (1405, N'HOT1', N'Hot', N'WithinPattern', 0, 2500,    0, 1000, 0.0480, 1, 1, N'تعرفه ۱۴۰۵ - خانگی - گرمسیر ۱', N'۰ تا ۱۰۰۰ kWh'),
+    (1405, N'HOT1', N'Hot', N'WithinPattern', 0, 2500, 1000, 2000, 0.0540, 1, 2, N'تعرفه ۱۴۰۵ - خانگی - گرمسیر ۱', N'مازاد ۱۰۰۰ تا ۲۰۰۰ kWh'),
+    (1405, N'HOT1', N'Hot', N'WithinPattern', 0, 2500, 2000, 2500, 0.0600, 1, 3, N'تعرفه ۱۴۰۵ - خانگی - گرمسیر ۱', N'مازاد ۲۰۰۰ تا ۲۵۰۰ kWh'),
+    -- ── گرمسیر ۲، ماه گرم، در الگو (تا ۱۵۰۰ kWh) ─────────────────────────────
+    (1405, N'HOT2', N'Hot', N'WithinPattern', 0, 1500,    0, 1000, 0.1070, 1, 1, N'تعرفه ۱۴۰۵ - خانگی - گرمسیر ۲', N'۰ تا ۱۰۰۰ kWh'),
+    (1405, N'HOT2', N'Hot', N'WithinPattern', 0, 1500, 1000, 1500, 0.2500, 1, 2, N'تعرفه ۱۴۰۵ - خانگی - گرمسیر ۲', N'مازاد ۱۰۰۰ تا ۱۵۰۰ kWh'),
+    -- ── گرمسیر ۳، ماه گرم، در الگو (تا ۶۰۰ kWh) ──────────────────────────────
+    (1405, N'HOT3', N'Hot', N'WithinPattern', 0, 600, 0, 600, 0.1220, 1, 1, N'تعرفه ۱۴۰۵ - خانگی - گرمسیر ۳', N'۰ تا ۶۰۰ kWh'),
+    -- ── گرمسیر ۴، ماه گرم، در الگو (تا ۴۵۰ kWh) ──────────────────────────────
+    (1405, N'HOT4', N'Hot', N'WithinPattern', 0, 450,   0, 100, 0.1280, 1, 1, N'تعرفه ۱۴۰۵ - خانگی - گرمسیر ۴', N'۰ تا ۱۰۰ kWh'),
+    (1405, N'HOT4', N'Hot', N'WithinPattern', 0, 450, 100, 200, 0.1510, 1, 2, N'تعرفه ۱۴۰۵ - خانگی - گرمسیر ۴', N'مازاد ۱۰۰ تا ۲۰۰ kWh'),
+    (1405, N'HOT4', N'Hot', N'WithinPattern', 0, 450, 200, 300, 0.2600, 1, 3, N'تعرفه ۱۴۰۵ - خانگی - گرمسیر ۴', N'مازاد ۲۰۰ تا ۳۰۰ kWh'),
+    (1405, N'HOT4', N'Hot', N'WithinPattern', 0, 450, 300, 450, 0.4200, 1, 4, N'تعرفه ۱۴۰۵ - خانگی - گرمسیر ۴', N'مازاد ۳۰۰ تا ۴۵۰ kWh'),
+    -- ── گرمسیر ۴، ماه گرم، پرمصرف بیش از ۴۵۰ ────────────────────────────────
+    (1405, N'HOT4', N'Hot', N'OverPattern', 450, 0,    0, 450, 0.4000, 1, 1, N'تعرفه ۱۴۰۵ - خانگی - گرمسیر ۴ - پرمصرف', N'کل مصرف ۰ تا ۴۵۰ با ضریب ۰.۴'),
+    (1405, N'HOT4', N'Hot', N'OverPattern', 450, 0,  450, 675, 1.2000, 1, 2, N'تعرفه ۱۴۰۵ - خانگی - گرمسیر ۴ - پرمصرف', N'مازاد ۴۵۰ تا ۶۷۵ با ضریب ۱.۲'),
+    (1405, N'HOT4', N'Hot', N'OverPattern', 450, 0,  675,1125, 2.0000, 1, 3, N'تعرفه ۱۴۰۵ - خانگی - گرمسیر ۴ - پرمصرف', N'مازاد ۶۷۵ تا ۱۱۲۵ با ضریب ۲'),
+    (1405, N'HOT4', N'Hot', N'OverPattern', 450, 0, 1125,   0, 4.0000, 1, 4, N'تعرفه ۱۴۰۵ - خانگی - گرمسیر ۴ - پرمصرف', N'مازاد ۱۱۲۵ به بالا با ضریب ۴'),
+    -- ── گرمسیر ۳، ماه گرم، پرمصرف بیش از ۶۰۰ ────────────────────────────────
+    (1405, N'HOT3', N'Hot', N'OverPattern', 600, 0,    0, 600, 0.4000, 0.37, 1, N'تعرفه ۱۴۰۵ - خانگی - گرمسیر ۳ - پرمصرف', N'کل مصرف ۰ تا ۶۰۰ با ضریب ۰.۴ و ضریب اعمال ۰.۳۷'),
+    (1405, N'HOT3', N'Hot', N'OverPattern', 600, 0,  600, 900, 1.2000, 0.14, 2, N'تعرفه ۱۴۰۵ - خانگی - گرمسیر ۳ - پرمصرف', N'مازاد ۶۰۰ تا ۹۰۰ با ضریب ۱.۲ و ضریب اعمال ۰.۱۴'),
+    (1405, N'HOT3', N'Hot', N'OverPattern', 600, 0,  900,1000, 2.0000, 0.20, 3, N'تعرفه ۱۴۰۵ - خانگی - گرمسیر ۳ - پرمصرف', N'مازاد ۹۰۰ تا ۱۰۰۰ با ضریب ۲ و ضریب اعمال ۰.۲'),
+    (1405, N'HOT3', N'Hot', N'OverPattern', 600, 0, 1000,1500, 2.0000, 1.00, 4, N'تعرفه ۱۴۰۵ - خانگی - گرمسیر ۳ - پرمصرف', N'مازاد ۱۰۰۰ تا ۱۵۰۰ با ضریب ۲'),
+    (1405, N'HOT3', N'Hot', N'OverPattern', 600, 0, 1500,   0, 4.0000, 1.00, 5, N'تعرفه ۱۴۰۵ - خانگی - گرمسیر ۳ - پرمصرف', N'مازاد ۱۵۰۰ به بالا با ضریب ۴'),
+    -- ── گرمسیر ۲، ماه گرم، پرمصرف بیش از ۱۵۰۰ ───────────────────────────────
+    (1405, N'HOT2', N'Hot', N'OverPattern', 1500, 0,     0, 1500, 0.4000, 0.45, 1, N'تعرفه ۱۴۰۵ - خانگی - گرمسیر ۲ - پرمصرف', N'کل مصرف ۰ تا ۱۵۰۰ با ضریب ۰.۴ و ضریب اعمال ۰.۴۵'),
+    (1405, N'HOT2', N'Hot', N'OverPattern', 1500, 0,  1500, 2000, 1.2000, 0.40, 2, N'تعرفه ۱۴۰۵ - خانگی - گرمسیر ۲ - پرمصرف', N'مازاد ۱۵۰۰ تا ۲۰۰۰ با ضریب ۱.۲ و ضریب اعمال ۰.۴'),
+    (1405, N'HOT2', N'Hot', N'OverPattern', 1500, 0,  2000, 2250, 1.2000, 1.00, 3, N'تعرفه ۱۴۰۵ - خانگی - گرمسیر ۲ - پرمصرف', N'مازاد ۲۰۰۰ تا ۲۲۵۰ با ضریب ۱.۲'),
+    (1405, N'HOT2', N'Hot', N'OverPattern', 1500, 0,  2250, 3750, 2.0000, 1.00, 4, N'تعرفه ۱۴۰۵ - خانگی - گرمسیر ۲ - پرمصرف', N'مازاد ۲۲۵۰ تا ۳۷۵۰ با ضریب ۲'),
+    (1405, N'HOT2', N'Hot', N'OverPattern', 1500, 0,  3750,    0, 4.0000, 1.00, 5, N'تعرفه ۱۴۰۵ - خانگی - گرمسیر ۲ - پرمصرف', N'مازاد ۳۷۵۰ به بالا با ضریب ۴'),
+    -- ── گرمسیر ۱، ماه گرم، پرمصرف ۲۵۰۰ تا ۳۰۰۰ ──────────────────────────────
+    (1405, N'HOT1', N'Hot', N'OverPattern', 2500, 3000,    0, 2500, 0.2500, 0.25, 1, N'تعرفه ۱۴۰۵ - خانگی - گرمسیر ۱ - پرمصرف', N'کل مصرف ۰ تا ۲۵۰۰ با ضریب ۰.۲۵ و ضریب اعمال ۰.۲۵'),
+    (1405, N'HOT1', N'Hot', N'OverPattern', 2500, 3000, 2500, 3000, 0.7500, 0.16, 2, N'تعرفه ۱۴۰۵ - خانگی - گرمسیر ۱ - پرمصرف', N'مازاد ۲۵۰۰ تا ۳۰۰۰ با ضریب ۰.۷۵ و ضریب اعمال ۰.۱۶'),
+    -- ── گرمسیر ۱، ماه گرم، پرمصرف بیش از ۳۰۰۰ ───────────────────────────────
+    (1405, N'HOT1', N'Hot', N'OverPattern', 3000, 0,    0, 2500, 0.2500, 0.25, 1, N'تعرفه ۱۴۰۵ - خانگی - گرمسیر ۱ - پرمصرف', N'کل مصرف ۰ تا ۲۵۰۰ با ضریب ۰.۲۵ و ضریب اعمال ۰.۲۵'),
+    (1405, N'HOT1', N'Hot', N'OverPattern', 3000, 0, 2500, 3000, 0.7500, 0.50, 2, N'تعرفه ۱۴۰۵ - خانگی - گرمسیر ۱ - پرمصرف', N'مازاد ۲۵۰۰ تا ۳۰۰۰ با ضریب ۰.۷۵ و ضریب اعمال ۰.۵'),
+    (1405, N'HOT1', N'Hot', N'OverPattern', 3000, 0, 3000, 3750, 0.7500, 1.00, 3, N'تعرفه ۱۴۰۵ - خانگی - گرمسیر ۱ - پرمصرف', N'مازاد ۳۰۰۰ تا ۳۷۵۰ با ضریب ۰.۷۵'),
+    (1405, N'HOT1', N'Hot', N'OverPattern', 3000, 0, 3750, 6250, 1.2500, 1.00, 4, N'تعرفه ۱۴۰۵ - خانگی - گرمسیر ۱ - پرمصرف', N'مازاد ۳۷۵۰ تا ۶۲۵۰ با ضریب ۱.۲۵'),
+    (1405, N'HOT1', N'Hot', N'OverPattern', 3000, 0, 6250,    0, 2.5000, 1.00, 5, N'تعرفه ۱۴۰۵ - خانگی - گرمسیر ۱ - پرمصرف', N'مازاد ۶۲۵۰ به بالا با ضریب ۲.۵')
+) v([Year], RegionCode, Season, Scenario, PatternFromKWh, PatternToKWh,
+    BandFromKWh, BandToKWh, Coefficient, TariffFactor, SortOrder, SourceDocument, Description);");
+
+        logger.LogInformation("Schema version: {Version}", SchemaUpgradeRunner.CurrentVersion(db));
+
+        // A failed step is only a log line, and the site keeps serving: every device query
+        // then dies with "Invalid column name" and the panel shows a 500 instead of a list
+        // (exactly what happened with steps 2, 4 and 5). Make that state explicit at startup
+        // instead of leaving it to the first request. Read-only: nothing is repaired here.
+        try
+        {
+            var missing = db.Database.SqlQueryRaw<string>(@"
+SELECT want.name AS Value
+  FROM (VALUES ('LastMeasurementAt'), ('LastTemperatureC'), ('LastTemperatureAt')) AS want(name)
+ WHERE NOT EXISTS (SELECT 1 FROM sys.columns c
+                    WHERE c.object_id = OBJECT_ID('dbo.Devices') AND c.name = want.name)")
+                .ToList();
+            if (missing.Count > 0)
+                logger.LogCritical(
+                    "Schema is behind the code: dbo.Devices is missing {Columns}. Device endpoints will return 500 until the upgrade succeeds.",
+                    string.Join(", ", missing));
+        }
+        catch (Exception ex) { logger.LogWarning(ex, "Schema column verification failed"); }
+    }
+    catch (Exception ex)
+    {
+        logger.LogError(ex, "Schema upgrade runner failed; the application continues on the baseline schema");
+    }
 }
 
 app.UseResponseCompression();
-app.UseCors("All");
+app.UseCors("Panel");
+
+if (requireHttps)
+{
+    app.UseHsts();
+    app.UseHttpsRedirection();
+}
+
+// Never let a browser pin index.html (or the Blazor boot files) to an old publish. The
+// CSS/JS links in index.html already carry a ?v= stamp, but a cached index.html would
+// keep pointing at the old ones after a deploy — that is exactly how a UI fix "does not
+// arrive" on a phone while desktop looks fine.
+app.Use(async (context, next) =>
+{
+    context.Response.OnStarting(() =>
+    {
+        var contentType = context.Response.ContentType ?? "";
+        if (contentType.StartsWith("text/html", StringComparison.OrdinalIgnoreCase))
+        {
+            context.Response.Headers["Cache-Control"] = "no-cache, no-store, must-revalidate";
+            context.Response.Headers["Pragma"] = "no-cache";
+            context.Response.Headers["Expires"] = "0";
+        }
+        else if (context.Request.Path.StartsWithSegments("/_framework"))
+        {
+            context.Response.Headers["Cache-Control"] = "no-cache";
+        }
+        return Task.CompletedTask;
+    });
+    await next();
+});
+
 app.UseStaticFiles();
 app.UseRouting();
+// After routing: endpoint-scoped policies (the "ingestion" bucket) need the selected
+// endpoint, and the global limiter keys off the request path.
+app.UseRateLimiter();
 if (app.Environment.IsDevelopment())
 {
     app.UseDeveloperExceptionPage();
@@ -1575,6 +2777,89 @@ if (app.Environment.IsDevelopment())
 app.UseAuthentication();
 app.UseAuthorization();
 app.MapControllers();
+
+// Liveness + operability in one place, anonymous because a monitor cannot hold a JWT. It
+// exposes no device payload — only counts, the schema version and the last publish time —
+// and answers the questions that used to require grepping log files:
+//   * is the database reachable, and which schema version is it on?
+//   * are devices publishing, and what is failing (rejected / duplicate / busy)?
+//   * is a known-exposed secret still configured?
+// Health endpoint.
+//
+// /health is anonymous, so anything that polls it - a reverse proxy, an uptime monitor, a
+// browser tab left open, or someone with curl - can call it in a loop. Each call opens a
+// connection, scans the secret table and sorts the ingestion metrics, so an unbounded handler
+// turns a monitoring endpoint into a load generator on the same server that must accept the
+// fleet. The result is therefore computed at most once every few seconds and shared; a health
+// answer that is a couple of seconds old is still a correct health answer.
+const int HealthCacheSeconds = 5;
+var healthGate = new SemaphoreSlim(1, 1);
+var healthComputedAt = DateTime.MinValue;
+object? healthPayload = null;
+var healthStatusCode = StatusCodes.Status200OK;
+
+app.MapGet("/health", async (HttpContext ctx) =>
+{
+    if (healthPayload is null || DateTime.UtcNow - healthComputedAt >= TimeSpan.FromSeconds(HealthCacheSeconds))
+    {
+        await healthGate.WaitAsync(ctx.RequestAborted);
+        try
+        {
+            if (healthPayload is null || DateTime.UtcNow - healthComputedAt >= TimeSpan.FromSeconds(HealthCacheSeconds))
+            {
+                var db = ctx.RequestServices.GetRequiredService<AppDbContext>();
+                var metrics = ctx.RequestServices.GetRequiredService<IngestionMetrics>();
+
+                var dbOk = false;
+                string dbError = "";
+                try
+                {
+                    dbOk = await db.Database.CanConnectAsync(ctx.RequestAborted);
+                }
+                catch (Exception ex)
+                {
+                    dbError = ex.GetBaseException().Message;
+                }
+
+                var findings = SecretHygiene.Inspect(ctx.RequestServices.GetRequiredService<IConfiguration>());
+                var degraded = dbOk && findings.Count > 0;
+
+                healthPayload = new
+                {
+                    status = !dbOk ? "unhealthy" : degraded ? "degraded" : "ok",
+                    utcNow = DateTime.UtcNow,
+                    database = new
+                    {
+                        connected = dbOk,
+                        error = dbOk ? null : dbError,
+                        schemaVersion = dbOk ? SchemaUpgradeRunner.CurrentVersion(db) : (int?)null
+                    },
+                    ingestion = metrics.Snapshot(),
+                    lastPublishUtc = metrics.LastSeenUtc,
+                    secrets = new
+                    {
+                        knownExposedConfigured = findings.Count,
+                        findings = findings.Select(f => new { f.Secret, f.Fingerprint }).ToArray()
+                    },
+                    process = new
+                    {
+                        uptimeSeconds = (long)(DateTime.UtcNow - System.Diagnostics.Process.GetCurrentProcess().StartTime.ToUniversalTime()).TotalSeconds,
+                        workingSetMb = Environment.WorkingSet / (1024 * 1024)
+                    }
+                };
+                healthStatusCode = dbOk ? StatusCodes.Status200OK : StatusCodes.Status503ServiceUnavailable;
+                healthComputedAt = DateTime.UtcNow;
+            }
+        }
+        finally
+        {
+            healthGate.Release();
+        }
+    }
+
+    ctx.Response.Headers.CacheControl = "no-store";
+    return Results.Json(healthPayload, statusCode: healthStatusCode);
+});
 
 app.UseBlazorFrameworkFiles();
 app.MapFallbackToFile("index.html");

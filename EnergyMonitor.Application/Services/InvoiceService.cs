@@ -97,25 +97,42 @@ public class InvoiceService : IInvoiceService
             return new SaveInvoiceResult { Success = false, Error = "خطا در محاسبه صورت‌حساب" };
         }
 
-        // Hard gate: a bill may only be issued from devices whose calibration has been
-        // validated against a reference measurement. Without this, a unit that was never
-        // calibrated (or was reset) would silently produce an authoritative invoice.
+        // Calibration is no longer a hard gate. The supported way to operate the meter is
+        // manual multiplicative calibration: the operator measures a real current/voltage
+        // and stores the factor on the device, and every number the device sends is already
+        // calibrated. The reference-meter certificate is an OPTIONAL seal, so a device
+        // without one is billable — but only after the operator explicitly acknowledges it.
+        //
+        // Why keep the acknowledgement at all: without it an automated caller could issue
+        // an authoritative invoice from a unit that was reset, replaced or never set up,
+        // and nobody would be able to tell later that this was a conscious decision.
         if (!billing.AllDevicesCalibrated)
         {
             var parts = new List<string>();
             if (billing.UncalibratedDeviceIds.Count > 0)
-                parts.Add("کالیبراسیون تأیید نشده: " + string.Join("، ", billing.UncalibratedDeviceIds));
+                parts.Add("بدون گواهی مرجع: " + string.Join("، ", billing.UncalibratedDeviceIds));
             if (billing.ExpiredCalibrationDeviceIds.Count > 0)
-                parts.Add("اعتبار کالیبراسیون منقضی: " + string.Join("، ", billing.ExpiredCalibrationDeviceIds));
+                parts.Add("گواهی منقضی: " + string.Join("، ", billing.ExpiredCalibrationDeviceIds));
 
             var devices = parts.Count > 0 ? string.Join(" | ", parts) : "نامشخص";
-            _log.LogWarning("Invoice refused for center {CenterId}: calibration gate {Devices}",
-                center.Id, devices);
-            return new SaveInvoiceResult
+
+            if (!request.AcknowledgeUncalibrated)
             {
-                Success = false,
-                Error = $"صدور صورت‌حساب ممکن نیست: {devices}"
-            };
+                _log.LogWarning(
+                    "Invoice blocked for center {CenterId}: calibration not acknowledged ({Devices})",
+                    center.Id, devices);
+                return new SaveInvoiceResult
+                {
+                    Success = false,
+                    Error = $"کالیبراسیون این دستگاه‌ها گواهی مرجع ندارد ({devices}). "
+                            + "برای صدور، تیک «می‌پذیرم» را بزنید یا کالیبراسیون را تأیید کنید."
+                };
+            }
+
+            _log.LogWarning(
+                "Invoice issued for center {CenterId} with calibration NOT validated against a reference meter "
+                + "(acknowledged by the operator): {Devices}",
+                center.Id, devices);
         }
 
         // Completeness gate: a calibrated meter that was offline for part of the period
@@ -245,6 +262,8 @@ public class InvoiceService : IInvoiceService
                         q.MissingHours,
                         q.SampleCount,
                         q.IsComplete,
+                        q.RecoveredHours,
+                        q.RecoveredKWh,
                         q.Issues
                     })
                 }),

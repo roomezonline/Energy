@@ -25,7 +25,8 @@ public:
         // EnergyTracker).
         PhaseData raw = _last;
 
-        // If disconnected, skip blocking Modbus reads — retry every 30s
+        // If disconnected, skip blocking Modbus reads — retry every 10s so a sensor
+        // that is wired up later is picked up quickly.
         if (_failCount >= MAX_FAILS && (int32_t)(millis() - _nextRetry) < 0) {
             raw.connected = false;
             return raw; // do not touch _last
@@ -40,15 +41,18 @@ public:
             raw.energy  = _values.energy;
             raw.pf      = _values.pf;
             _failCount = 0;
+            _everSeen = true;
             raw.connected = true;
+            raw.lastMs = millis();
             _nextRetry = 0;
         } else {
             _failCount++;
-            raw.connected = _failCount < MAX_FAILS;
+            // Never answered → not connected (prevents fake 0 W snapshots at boot).
+            raw.connected = _everSeen && _failCount < MAX_FAILS;
             if (!raw.connected) {
                 raw.voltage = 0; raw.current = 0; raw.power = 0; raw.pf = 0;
                 raw.energy = _last.energy;
-                _nextRetry = millis() + 30000;
+                _nextRetry = millis() + 10000;
             }
         }
 
@@ -58,14 +62,21 @@ public:
         if (g_calEnabled) {
             out.current = max(0.0f, out.current * g_cal.current + g_cal.offset);
             out.power   = max(0.0f, out.power   * g_cal.power);
-            float apparent = out.voltage * out.current;
-            out.pf = apparent > 0 ? constrain(out.power / apparent, 0.0f, 1.0f) : 0.0f;
+            // Keep the module's own PF (see phase_a.h): P/(V·I) after independent
+            // scaling is a fabricated number, not a measurement.
+            if (g_cal.pf > 0) out.pf = constrain(out.pf * g_cal.pf, 0.0f, 1.0f);
+        }
+        // Single source for S and Q (see phase_a.h).
+        out.apparent = out.voltage * out.current;
+        {
+            const float q2 = out.apparent * out.apparent - out.power * out.power;
+            out.reactive = (q2 > 0.0f) ? sqrtf(q2) : 0.0f;
         }
         return out;
     }
 
     PhaseData getLast() const { return _last; }
-    bool isConnected() const { return _failCount < MAX_FAILS; }
+    bool isConnected() const { return _everSeen && _failCount < MAX_FAILS; }
 
     void resetEnergy() {
         uint8_t cmd[6];
@@ -83,8 +94,9 @@ public:
 private:
     bool _initialized;
     PhaseData _last;
-    int _failCount = 0;
-    unsigned long _nextRetry = 0;
+    int _failCount = MAX_FAILS;   // start in "backoff" state: one probe, then 10 s
+    bool _everSeen = false;       // has this phase ever answered since boot?
+    unsigned long _nextRetry = 0; // 0 → the first probe happens immediately
 
     struct {
         float voltage, current, power, energy, pf;

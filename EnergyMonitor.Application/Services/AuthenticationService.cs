@@ -51,7 +51,7 @@ public class AuthenticationService : IAuthenticationService
             Token = token,
             UserId = user.Id,
             Username = user.Username,
-            Role = user.Role.ToString(),
+            Role = string.IsNullOrWhiteSpace(user.RoleCode) ? user.Role.ToString() : user.RoleCode!,
             FullName = user.FullName,
             CenterId = user.CenterId,
             CenterIds = centerIds

@@ -189,7 +189,28 @@ public class PdfReportService : IPdfReportService
                                 CostRow(tbl, r.PhaseCCost, $"{P(r.PhaseC.Total, "N3")} kWh", "هزینه فاز C", ref idx, "#f0f9ff", "#0369a1");
                             }
 
-                            if (r.HasTieredRates)
+                            if (r.IsResidential && r.ResidentialBands.Count > 0)
+                            {
+                                foreach (var band in r.ResidentialBands)
+                                {
+                                    if (band.ShowGroupHeader)
+                                    {
+                                        tbl.Cell().ColumnSpan(4).Background("#eef2ff").Border(0.5f).BorderColor("#e2e8f0")
+                                           .PaddingVertical(4).PaddingHorizontal(4).AlignRight()
+                                           .Text(band.GroupLabel).Bold().FontSize(8).FontColor("#3730a3");
+                                    }
+
+                                    var range = band.BandToKWh > 0
+                                        ? $"پله {P(band.BandFromKWh)} تا {P(band.BandToKWh)} kWh"
+                                        : $"پله {P(band.BandFromKWh)} kWh به بالا";
+                                    var coef = band.TariffFactor != 1m
+                                        ? $" (ضریب {P(band.Coefficient, "F4")} × {P(band.TariffFactor, "F2")})"
+                                        : $" (ضریب {P(band.Coefficient, "F4")})";
+
+                                    CostRow(tbl, band.Cost, $"{P(band.RatePerKWh)} ریال/kWh", range + coef, ref idx);
+                                }
+                            }
+                            else if (r.HasTieredRates)
                             {
                                 if (r.Tier1KWh > 0) CostRow(tbl, r.Tier1Cost, $"{P(r.Tier1Rate)} ریال/kWh", $"پله اول ({P(r.Tier1KWh, "N3")} kWh)", ref idx);
                                 if (r.Tier2KWh > 0) CostRow(tbl, r.Tier2Cost, $"{P(r.Tier2Rate)} ریال/kWh", $"پله دوم ({P(r.Tier2KWh, "N3")} kWh)", ref idx);

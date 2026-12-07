@@ -1,0 +1,295 @@
+@using EnergyMonitor.Domain.Security
+@inject WorkspaceService Workspace
+@inject AuthService Auth
+@inject NavigationManager Nav
+@inject IJSRuntime JS
+@implements IDisposable
+
+<button type="button" class="qs-trigger" @onclick="OpenAsync" title="جستجوی سریع (Ctrl+K)" aria-label="جستجوی سریع">
+    <span class="qs-trigger-ico">🔍</span>
+    <span class="qs-trigger-txt">جستجو…</span>
+    <kbd class="qs-kbd">Ctrl K</kbd>
+</button>
+
+@if (_open)
+{
+    <div class="qs-overlay" @onclick="Close">
+        <div class="qs-panel" @onclick:stopPropagation role="dialog" aria-modal="true" aria-label="جستجوی سریع">
+            <div class="qs-head">
+                <span class="qs-head-ico">🔍</span>
+                <input @ref="_input" class="qs-input" type="text" autocomplete="off"
+                       placeholder="شماره یا نام دستگاه، مرکز، کاربر یا صفحه…"
+                       value="@_term" @oninput="OnTermInput" @onkeydown="OnKeyDown" />
+                <button type="button" class="qs-close" @onclick="Close" title="بستن">Esc</button>
+            </div>
+
+            <div class="qs-body">
+                @if (_results.Count == 0)
+                {
+                    <div class="qs-empty">
+                        <div class="qs-empty-ico">🔎</div>
+                        <div class="qs-empty-t">نتیجه‌ای یافت نشد</div>
+                        <div class="qs-empty-d">
+                            شمارهٔ دستگاه (مثل AYSAD-001)، نام مرکز، نام کاربر یا نام صفحه را امتحان کنید.
+                        </div>
+                    </div>
+                }
+                else
+                {
+                    var index = 0;
+                    @foreach (var group in _results.GroupBy(r => r.Group))
+                    {
+                        <div class="qs-group">
+                            <div class="qs-group-t">@group.Key <span class="qs-group-n">@group.Count()</span></div>
+                            @foreach (var item in group)
+                            {
+                                var i = index++;
+                                <button type="button" class="qs-item @(i == _active ? "on" : "")"
+                                        @onmouseenter="() => _active = i"
+                                        @onclick="() => Choose(item)">
+                                    <span class="qs-item-ico">@item.Icon</span>
+                                    <span class="qs-item-b">
+                                        <span class="qs-item-t">@item.Title</span>
+                                        @if (!string.IsNullOrEmpty(item.Sub))
+                                        {
+                                            <span class="qs-item-s">@item.Sub</span>
+                                        }
+                                    </span>
+                                    <span class="qs-item-go">↵</span>
+                                </button>
+                            }
+                        </div>
+                    }
+                }
+            </div>
+
+            <div class="qs-foot">
+                <span class="qs-foot-key"><kbd>↑</kbd><kbd>↓</kbd> حرکت</span>
+                <span class="qs-foot-key"><kbd>Enter</kbd> انتخاب</span>
+                <span class="qs-foot-key"><kbd>Esc</kbd> بستن</span>
+                <span class="qs-foot-hint">جستجو فقط در مراکز و دستگاه‌های در دسترس شما انجام می‌شود</span>
+            </div>
+        </div>
+    </div>
+}
+
+@code {
+    private sealed record QuickPage(string Icon, string Title, string Sub, string Href, string? Permission);
+    private sealed record QuickItem(string Group, string Icon, string Title, string Sub, string Href);
+
+    /// <summary>
+    /// Pages the search may offer. The permission column mirrors the navigation map:
+    /// a result must never lead to a page the account cannot open.
+    /// </summary>
+    private static readonly QuickPage[] PageCatalog =
+    {
+        new("🏠", "داشبورد", "نمای کلی سامانه", "/dashboard", PermissionCodes.DashboardView),
+        new("📊", "پایش انرژی", "نمودارها و مقادیر لحظه‌ای", "/monitoring", PermissionCodes.MonitorView),
+        new("📟", "مدیریت دستگاه‌ها", "فهرست و ثبت دستگاه", "/devices", PermissionCodes.DeviceView),
+        new("⚙", "تنظیمات دستگاه", "پیکربندی پارامترهای کنتور", "/config", PermissionCodes.ConfigView),
+        new("🔐", "کالیبراسیون کنتور", "کالیبراسیون و سابقهٔ آن", "/calibration", PermissionCodes.CalibrationView),
+        new("🧩", "مدیریت فریمور", "نسخه‌ها و به‌روزرسانی دستگاه‌ها", "/firmware", PermissionCodes.FirmwareView),
+        new("📈", "گزارش مصرف", "گزارش روزانه، ماهانه و مقایسه‌ای", "/reports", PermissionCodes.ReportView),
+        new("🔔", "مدیریت هشدارها", "هشدارهای فعال و رفع‌شده", "/alarms", PermissionCodes.AlarmView),
+        new("⛔", "محدودیت مصرف", "سقف مصرف هر دستگاه", "/limits", PermissionCodes.LimitView),
+        new("🧾", "صورتحساب", "محاسبه و مشاهدهٔ صورتحساب", "/billing", PermissionCodes.BillingView),
+        new("💰", "مدیریت تعرفه‌ها", "تعرفه‌های انرژی", "/billing/tariffs", PermissionCodes.BillingView),
+        new("📁", "گروه دستگاه", "دسته‌بندی دستگاه‌ها", "/device-groups", PermissionCodes.GroupManage),
+        new("🏢", "مدیریت مراکز", "ثبت و ویرایش مراکز مصرف", "/centers", PermissionCodes.CenterManage),
+        new("🏙️", "شهرها", "مدیریت شهرها", "/cities", PermissionCodes.CenterManage),
+        new("📍", "استان‌ها", "مدیریت استان‌ها", "/provinces", PermissionCodes.CenterManage),
+        new("🗺️", "مناطق", "مدیریت مناطق جغرافیایی", "/regions", PermissionCodes.CenterManage),
+        new("👥", "مدیریت کاربران", "کاربران هر مرکز و نقش‌ها", "/users", PermissionCodes.UserManage),
+        new("🛡️", "نقش‌ها و مجوزها", "تعریف نقش و سطح دسترسی", "/roles", PermissionCodes.RoleManage),
+        new("🔍", "صحت داده‌ها", "بررسی یکپارچگی داده‌ها", "/integrity", null),
+        new("📟", "تأیید دستگاه‌ها", "درخواست‌های اتصال دستگاه", "/device-approvals", PermissionCodes.EnrollmentApprove)
+    };
+
+    private bool _open;
+    private bool _focusPending;
+    private bool _registered;
+    private string _term = "";
+    private int _active;
+    private List<QuickItem> _results = new();
+    private ElementReference _input;
+    private DotNetObjectReference<QuickSearch>? _self;
+
+    protected override void OnInitialized()
+    {
+        Workspace.Changed += OnWorkspaceChanged;
+        Rebuild();
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (firstRender)
+        {
+            _self = DotNetObjectReference.Create(this);
+            try
+            {
+                await JS.InvokeVoidAsync("quickSearch.register", _self);
+                _registered = true;
+            }
+            catch { }
+        }
+
+        if (_focusPending)
+        {
+            _focusPending = false;
+            try { await _input.FocusAsync(); } catch { }
+        }
+    }
+
+    private void OnWorkspaceChanged()
+    {
+        if (!_open) return;
+        _ = InvokeAsync(() => { Rebuild(); StateHasChanged(); });
+    }
+
+    private bool CanSee(QuickPage page)
+        => Auth.IsLoggedIn
+           && (page.Permission is null ? Auth.IsInRole("SuperAdmin") : Auth.HasPermission(page.Permission));
+
+    private async Task OpenAsync()
+    {
+        if (_open) return;
+
+        await Workspace.EnsureLoadedAsync();
+        _open = true;
+        _term = "";
+        _active = 0;
+        Rebuild();
+        _focusPending = true;
+        StateHasChanged();
+    }
+
+    private void Close()
+    {
+        _open = false;
+        _term = "";
+        _results = new();
+        _active = 0;
+        StateHasChanged();
+    }
+
+    /// <summary>Keyboard shortcut entry point (Ctrl+K), registered in quicksearch.js.</summary>
+    [Microsoft.JSInterop.JSInvokable]
+    public Task ToggleFromShortcut()
+        => InvokeAsync(async () =>
+        {
+            if (_open) Close();
+            else await OpenAsync();
+        });
+
+    private void OnTermInput(ChangeEventArgs e)
+    {
+        _term = e.Value?.ToString() ?? "";
+        _active = 0;
+        Rebuild();
+    }
+
+    private void OnKeyDown(KeyboardEventArgs e)
+    {
+        if (e.Key == "Escape") { Close(); return; }
+        if (_results.Count == 0) return;
+
+        if (e.Key == "ArrowDown")
+            _active = (_active + 1) % _results.Count;
+        else if (e.Key == "ArrowUp")
+            _active = (_active - 1 + _results.Count) % _results.Count;
+        else if (e.Key == "Enter")
+        {
+            Choose(_results[Math.Clamp(_active, 0, _results.Count - 1)]);
+            return;
+        }
+        else
+        {
+            return;
+        }
+
+        // Keyboard moved: the highlighted row must follow.
+        StateHasChanged();
+    }
+
+    private void Choose(QuickItem item)
+    {
+        Close();
+        Nav.NavigateTo(item.Href);
+    }
+
+    private void Rebuild()
+    {
+        var term = _term.Trim();
+        var list = new List<QuickItem>();
+
+        if (!Auth.IsLoggedIn)
+        {
+            _results = list;
+            return;
+        }
+
+        foreach (var page in PageCatalog)
+        {
+            if (!CanSee(page)) continue;
+            if (term.Length > 0 && !Matches(term, page.Title, page.Sub)) continue;
+            list.Add(new QuickItem("صفحه‌ها", page.Icon, page.Title, page.Sub, page.Href));
+        }
+
+        if (term.Length > 0)
+        {
+            var centerNames = Workspace.Centers.ToDictionary(c => c.Id, c => c.Name, EqualityComparer<Guid>.Default);
+            var centers = Workspace.Centers
+                .Where(c => Matches(term, c.Name, c.Code))
+                .Take(5)
+                .ToList();
+
+            foreach (var c in centers)
+            {
+                list.Add(new QuickItem(
+                    "مراکز",
+                    "🏢",
+                    c.Name,
+                    string.IsNullOrWhiteSpace(c.CityName) ? $"کد {c.Code}" : $"{c.CityName} · کد {c.Code}",
+                    Nav.GetUriWithQueryParameters("/devices", new Dictionary<string, object?> { ["center"] = c.Id.ToString() })));
+            }
+
+            var deviceHref = Auth.HasPermission(PermissionCodes.MonitorView) ? "/monitoring" : "/devices";
+            var devices = Workspace.Devices
+                .Where(d => Matches(term, d.DeviceId, d.DisplayName))
+                .Take(6)
+                .ToList();
+
+            foreach (var d in devices)
+            {
+                list.Add(new QuickItem(
+                    "دستگاه‌ها",
+                    "📟",
+                    $"{d.DeviceId} — {d.DisplayName}",
+                    centerNames.TryGetValue(d.CenterId, out var cn)
+                        ? $"{cn} · {(d.IsOnline ? "آنلاین" : "بدون ارتباط اخیر")}"
+                        : (d.IsOnline ? "آنلاین" : "بدون ارتباط اخیر"),
+                    Nav.GetUriWithQueryParameters(deviceHref, new Dictionary<string, object?>
+                    {
+                        ["center"] = d.CenterId.ToString(),
+                        ["device"] = d.DeviceId
+                    })));
+            }
+        }
+
+        _results = list;
+    }
+
+    private static bool Matches(string term, params string?[] values)
+        => values.Any(v => !string.IsNullOrEmpty(v)
+                           && v.Contains(term, StringComparison.OrdinalIgnoreCase));
+
+    public void Dispose()
+    {
+        Workspace.Changed -= OnWorkspaceChanged;
+
+        if (_registered)
+            _ = JS.InvokeVoidAsync("quickSearch.unregister").AsTask();
+
+        _self?.Dispose();
+    }
+}

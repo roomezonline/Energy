@@ -82,6 +82,14 @@ public class BillingResultDto
     public decimal Tier2Cost { get; set; }
     public decimal Tier3Cost { get; set; }
 
+    // Official residential (خانگی) tariff breakdown
+    public bool IsResidential { get; set; }
+    public string? ResidentialRegionCode { get; set; }
+    public decimal? MonthlyAverageKWh { get; set; }
+    public string? ResidentialSeason { get; set; }
+    public bool IsOverPattern { get; set; }
+    public List<ResidentialBandDetailDto> ResidentialBands { get; set; } = new();
+
     // New cost components
     public decimal PeakPenalty { get; set; }
     public bool HasPeakPenalty { get; set; }
@@ -128,6 +136,25 @@ public class BillingResultItem
     public decimal FinalValue => OverrideValue ?? AutoValue;
     public bool IsOverridden => OverrideValue.HasValue;
     public string? OverrideReason { get; set; }
+}
+
+public class ResidentialBandDetailDto
+{
+    public string Season { get; set; } = "";
+    public string Scenario { get; set; } = "";
+    public int PersianYear { get; set; }
+    public int PersianMonth { get; set; }
+    public decimal PatternKWh { get; set; }
+    public decimal MonthlyKWh { get; set; }
+    public decimal BandFromKWh { get; set; }
+    public decimal BandToKWh { get; set; }
+    public decimal Coefficient { get; set; }
+    public decimal TariffFactor { get; set; }
+    public decimal RatePerKWh { get; set; }
+    public decimal KWh { get; set; }
+    public decimal Cost { get; set; }
+    public bool ShowGroupHeader { get; set; }
+    public string GroupLabel { get; set; } = "";
 }
 
 public class PhasePeriodKWh

@@ -1,0 +1,585 @@
+@page "/device-approvals"
+@using System.Net.Http.Json
+@using EnergyMonitor.Domain.Security
+@inject HttpClient Http
+@inject AuthService Auth
+@inject ToastService Toast
+@inject IJSRuntime JS
+@implements IDisposable
+
+@if (!Auth.HasPermission(PermissionCodes.EnrollmentApprove))
+{
+    <div class="apv-denied">
+        <div class="apv-denied-icon">🔒</div>
+        <h3>دسترسی محدود</h3>
+        <p>این بخش فقط برای سوپر ادمین است.</p>
+        <a href="/dashboard" class="apv-back">← بازگشت به داشبورد</a>
+    </div>
+}
+else
+{
+<style>
+    .apv-wrap{padding:4px 0 40px}
+    .apv-head{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;margin-bottom:16px}
+    .apv-title{display:flex;align-items:center;gap:10px;font-size:19px;font-weight:800;color:var(--text,#1f2937)}
+    .apv-title .ic{font-size:23px}
+    .apv-head-acts{display:flex;gap:8px;flex-wrap:wrap}
+    .apv-btn{border:1px solid var(--border,#e5e7eb);background:var(--bg-card,#fff);color:var(--text,#1f2937);border-radius:10px;padding:8px 14px;font-size:13px;font-weight:700;cursor:pointer;font-family:inherit;display:inline-flex;align-items:center;gap:6px}
+    .apv-btn:hover{filter:brightness(.97)}
+    .apv-btn:disabled{opacity:.55;cursor:not-allowed}
+    .apv-btn-ok{background:#059669;border-color:#059669;color:#fff}
+    .apv-btn-no{background:#dc2626;border-color:#dc2626;color:#fff}
+    .apv-btn-warn{background:#f59e0b;border-color:#f59e0b;color:#fff}
+    .apv-tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px}
+    .apv-tab{border:1px solid var(--border,#e5e7eb);background:transparent;border-radius:20px;padding:6px 14px;font-size:12.5px;font-weight:700;cursor:pointer;font-family:inherit;color:var(--text-muted,#6b7280)}
+    .apv-tab.on{background:#1d4ed8;border-color:#1d4ed8;color:#fff}
+    .apv-tab b{font-weight:800}
+    .apv-alert{background:#fffbeb;border:1px solid #fcd34d;color:#92400e;border-radius:12px;padding:11px 14px;font-size:12.5px;line-height:1.85;margin-bottom:14px}
+    .apv-empty{text-align:center;padding:46px 16px;color:var(--text-muted,#6b7280)}
+    .apv-empty .e-ic{font-size:44px;margin-bottom:10px}
+    .apv-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(360px,1fr));gap:14px}
+    .apv-card{background:var(--bg-card,#fff);border:1px solid var(--border,#e5e7eb);border-radius:16px;overflow:hidden;box-shadow:0 1px 3px rgba(0,0,0,.05)}
+    .apv-card--pending{border-right:4px solid #f59e0b}
+    .apv-card--rejected{border-right:4px solid #dc2626}
+    .apv-card--legacy{border-right:4px solid #6b7280}
+    .apv-card--approved{border-right:4px solid #059669}
+    .apv-card-h{display:flex;justify-content:space-between;align-items:flex-start;gap:8px;padding:13px 15px 9px}
+    .apv-id{font-weight:800;font-size:15px;direction:ltr;font-family:ui-monospace,Consolas,monospace;color:var(--text,#1f2937)}
+    .apv-name{font-size:12px;color:var(--text-muted,#6b7280);margin-top:2px}
+    .apv-badge{font-size:11px;font-weight:800;border-radius:20px;padding:4px 10px;white-space:nowrap}
+    .apv-b-pending{background:#fef3c7;color:#92400e}
+    .apv-b-rejected{background:#fee2e2;color:#991b1b}
+    .apv-b-legacy{background:#f3f4f6;color:#374151}
+    .apv-b-approved{background:#d1fae5;color:#065f46}
+    .apv-body{padding:0 15px 12px}
+    .apv-row{display:flex;gap:8px;font-size:12.5px;padding:4px 0;border-bottom:1px dashed rgba(0,0,0,.06)}
+    .apv-row:last-child{border-bottom:0}
+    .apv-k{color:var(--text-muted,#6b7280);min-width:96px}
+    .apv-v{font-weight:600;color:var(--text,#1f2937);word-break:break-all}
+    .apv-v.ltr{direction:ltr;text-align:right;font-family:ui-monospace,Consolas,monospace;font-size:12px}
+    .apv-warn{background:#fef2f2;border:1px solid #fecaca;color:#991b1b;border-radius:9px;padding:7px 10px;font-size:11.5px;font-weight:700;margin:6px 0 2px;line-height:1.7}
+    .apv-sample{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin:8px 0 4px}
+    .apv-ph{background:rgba(29,78,216,.06);border:1px solid rgba(29,78,216,.14);border-radius:9px;padding:7px 8px;text-align:center}
+    .apv-ph .l{font-size:10.5px;color:#1d4ed8;font-weight:800}
+    .apv-ph .v{font-size:12.5px;font-weight:800;color:#1e3a8a;direction:ltr;margin-top:2px}
+    .apv-ph .p{font-size:10.5px;color:#475569;direction:ltr}
+    .apv-foot{display:flex;gap:7px;padding:10px 15px 14px;flex-wrap:wrap}
+    .apv-foot .apv-btn{flex:1;justify-content:center;padding:8px 10px;font-size:12.5px}
+    .apv-trace{background:rgba(15,23,42,.035);border:1px solid var(--border,#e5e7eb);border-radius:11px;padding:8px 10px;margin:8px 0 2px}
+    .apv-trace-h{font-size:11px;font-weight:800;color:var(--text-muted,#6b7280);margin-bottom:5px}
+    .apv-trace-s{display:flex;align-items:center;gap:7px;font-size:11.5px;padding:2.5px 0;color:var(--text-muted,#6b7280)}
+    .apv-trace-s .dot{width:9px;height:9px;border-radius:50%;background:#cbd5e1;flex:0 0 auto}
+    .apv-trace-s.done{color:var(--text,#1f2937)}
+    .apv-trace-s.done .dot{background:#10b981;box-shadow:0 0 0 2px rgba(16,185,129,.18)}
+    .apv-trace-s .lbl{font-weight:700;min-width:110px}
+    .apv-trace-s .when{direction:ltr;text-align:left;font-size:11px;margin-inline-start:auto}
+    .apv-trace-err{margin-top:5px;background:#fef2f2;border:1px solid #fecaca;color:#991b1b;border-radius:8px;padding:5px 8px;font-size:11px;font-weight:700}
+    .apv-overlay{position:fixed;inset:0;background:rgba(15,23,42,.55);display:flex;align-items:center;justify-content:center;z-index:1200;padding:16px}
+    .apv-modal{background:var(--bg-card,#fff);border-radius:16px;max-width:520px;width:100%;max-height:88vh;overflow:auto;box-shadow:0 20px 60px rgba(0,0,0,.3)}
+    .apv-mh{display:flex;justify-content:space-between;align-items:center;padding:14px 18px;border-bottom:1px solid var(--border,#e5e7eb);font-weight:800;font-size:15px}
+    .apv-mh button{border:0;background:transparent;font-size:22px;cursor:pointer;color:#6b7280;line-height:1}
+    .apv-mb{padding:16px 18px;font-size:13px;line-height:1.9}
+    .apv-mb textarea{width:100%;min-height:74px;border:1px solid var(--border,#e5e7eb);border-radius:10px;padding:9px 11px;font-family:inherit;font-size:13px;resize:vertical}
+    .apv-mf{display:flex;gap:8px;justify-content:flex-start;padding:12px 18px 16px}
+    .apv-key{background:#0f172a;color:#7dd3fc;border-radius:10px;padding:12px;direction:ltr;text-align:left;font-family:ui-monospace,Consolas,monospace;font-size:13px;word-break:break-all;user-select:all}
+    .apv-note{background:#eff6ff;border:1px solid #bfdbfe;color:#1e40af;border-radius:10px;padding:10px 12px;font-size:12.5px;line-height:1.85;margin-top:10px}
+    .apv-denied{text-align:center;padding:60px 20px}
+    .apv-denied-icon{font-size:48px;margin-bottom:12px}
+    .apv-back{display:inline-block;margin-top:12px;color:#1d4ed8;font-weight:700}
+</style>
+
+<div class="apv-wrap">
+    <div class="apv-head">
+        <div class="apv-title"><span class="ic">🛡️</span><span>تأیید و توزیع کلید دستگاه‌ها</span></div>
+        <div class="apv-head-acts">
+            <button class="apv-btn" @onclick="Load" disabled="@_busy">🔄 به‌روزرسانی</button>
+        </div>
+    </div>
+
+    <div class="apv-alert">
+        هر دستگاه در اولین اتصال، کلید خود را <b>به‌صورت خودکار</b> دریافت می‌کند؛ اما تا وقتی شما اینجا تأیید نکنید،
+        داده‌هایش <b>ذخیره، صورتحساب یا آلارم نمی‌شود</b> (فقط نمایش زنده). قبل از تأیید، MAC روی برچسب دستگاه را با
+        مقدار زیر مقایسه کنید و درستی ولتاژ/توان را ببینید.
+        اگر دستگاهی کلیدش را از دست بدهد، همان کلید قابل بازسازی است و با دکمهٔ «ارسال کلید» در پاسخ ارسال بعدی دستگاه
+        روی آن ذخیره می‌شود؛ مسیر درخواست ← صدور ← دریافت ← تأیید در هر کارت نمایش داده می‌شود.
+    </div>
+
+    <div class="apv-tabs">
+        @foreach (var t in _tabs)
+        {
+            <button class="apv-tab @(_tab == t.Key ? "on" : "")" @onclick="() => _tab = t.Key">
+                @t.Value <b>@CountOf(t.Key)</b>
+            </button>
+        }
+    </div>
+
+    @if (_loading)
+    {
+        <div class="apv-empty"><div class="e-ic">⏳</div><div>در حال دریافت…</div></div>
+    }
+    else if (Filtered().Count == 0)
+    {
+        <div class="apv-empty">
+            <div class="e-ic">✅</div>
+            <div>در این دسته چیزی نیست.</div>
+        </div>
+    }
+    else
+    {
+        <div class="apv-grid">
+            @foreach (var d in Filtered())
+            {
+                <div class="apv-card @CardClass(d)">
+                    <div class="apv-card-h">
+                        <div>
+                            <div class="apv-id">@d.DeviceId</div>
+                            <div class="apv-name">@d.DisplayName @(string.IsNullOrEmpty(d.CenterName) ? "" : "· " + d.CenterName)</div>
+                        </div>
+                        <span class="apv-badge @BadgeClass(d)">@StatusText(d)</span>
+                    </div>
+                    <div class="apv-body">
+                        <div class="apv-row"><span class="apv-k">MAC دستگاه</span><span class="apv-v ltr">@(d.MacAddress ?? "—")</span></div>
+                        @if (!string.IsNullOrEmpty(d.RegisteredMac))
+                        {
+                            <div class="apv-row"><span class="apv-k">MAC ثبت‌شده</span><span class="apv-v ltr">@d.RegisteredMac</span></div>
+                        }
+                        @if (d.MacMismatch)
+                        {
+                            <div class="apv-warn">⚠️ MAC ارسالی با MAC ثبت‌شده فرق دارد (آخرین مقدار: @(d.LastMacSeen ?? "—")). تا این تناقض روشن نشود تأیید نکنید.</div>
+                        }
+                        <div class="apv-row"><span class="apv-k">IP</span><span class="apv-v ltr">@(d.LastIp ?? d.RequestedIp ?? "—")</span></div>
+                        <div class="apv-row"><span class="apv-k">آخرین ارتباط</span><span class="apv-v">@(d.LastSeenAt.HasValue ? d.LastSeenAt.Value.ToPersianDateTime() : "—")</span></div>
+                        <div class="apv-row"><span class="apv-k">فاز</span><span class="apv-v">@d.PhaseCount</span></div>
+                        @if (d.PublishCount > 0)
+                        {
+                            <div class="apv-row"><span class="apv-k">تعداد ارسال</span><span class="apv-v">@d.PublishCount</span></div>
+                        }
+
+                        @* ---- key exchange trace: request → issue → delivery → confirmation ---- *@
+                        <div class="apv-trace">
+                            <div class="apv-trace-h">تبادل کلید بین دستگاه و سرور</div>
+                            @if (d.RequestedAt.HasValue)
+                            {
+                                <div class="apv-trace-s done">
+                                    <span class="dot"></span>
+                                    <span class="lbl">زمان درخواست</span>
+                                    <span class="when">@T(d.RequestedAt)</span>
+                                </div>
+                            }
+                            <div class="apv-trace-s @(d.HasApiKey ? "done" : "")">
+                                <span class="dot"></span>
+                                <span class="lbl">صدور کلید</span>
+                                <span class="when">@T(d.KeyIssuedAt) @ReasonText(d.Reason)</span>
+                            </div>
+                            <div class="apv-trace-s @(d.KeyDeliveredAt.HasValue ? "done" : "")">
+                                <span class="dot"></span>
+                                <span class="lbl">دریافت توسط دستگاه</span>
+                                <span class="when">@(d.KeyRefreshPending ? "در صف ارسال در پاسخ بعدی" : T(d.KeyDeliveredAt))</span>
+                            </div>
+                            <div class="apv-trace-s @(d.KeyConfirmedAt.HasValue ? "done" : "")">
+                                <span class="dot"></span>
+                                <span class="lbl">تأیید با ارسال داده</span>
+                                <span class="when">@T(d.KeyConfirmedAt)</span>
+                            </div>
+                            @if (!string.IsNullOrEmpty(d.LastAuthError))
+                            {
+                                <div class="apv-trace-err">آخرین خطای احراز هویت: @ErrText(d.LastAuthError) <b class="ltr">(@d.LastAuthError)</b></div>
+                            }
+                        </div>
+
+                        @if (d.Sample is not null && d.PublishCount > 0)
+                        {
+                            <div class="apv-sample">
+                                <div class="apv-ph"><div class="l">فاز A</div><div class="v">@V(d.Sample.VoltageA)</div><div class="p">@W(d.Sample.PowerA)</div></div>
+                                <div class="apv-ph"><div class="l">فاز B</div><div class="v">@V(d.Sample.VoltageB)</div><div class="p">@W(d.Sample.PowerB)</div></div>
+                                <div class="apv-ph"><div class="l">فاز C</div><div class="v">@V(d.Sample.VoltageC)</div><div class="p">@W(d.Sample.PowerC)</div></div>
+                            </div>
+                            <div class="apv-row"><span class="apv-k">فرکانس</span><span class="apv-v ltr">@(d.Sample.Frequency?.ToString("0.00") ?? "—") Hz</span></div>
+                            <div class="apv-row"><span class="apv-k">دما</span><span class="apv-v ltr">@(d.Sample.Temperature?.ToString("0.0") ?? "—") °C</span></div>
+                        }
+
+                        @if (!string.IsNullOrEmpty(d.ReviewNote))
+                        {
+                            <div class="apv-row"><span class="apv-k">یادداشت</span><span class="apv-v">@d.ReviewNote</span></div>
+                        }
+                        @if (d.ReviewedAt.HasValue)
+                        {
+                            <div class="apv-row"><span class="apv-k">بررسی</span><span class="apv-v">@T(d.ReviewedAt) · @(string.IsNullOrEmpty(d.ReviewedBy) ? "—" : d.ReviewedBy)</span></div>
+                        }
+                    </div>
+                    <div class="apv-foot">
+                        @if (d.Status == "Pending")
+                        {
+                            <button class="apv-btn apv-btn-ok" @onclick="() => OpenReview(d, true)" disabled="@_busy">✔ تأیید و توزیع کلید</button>
+                            <button class="apv-btn apv-btn-no" @onclick="() => OpenReview(d, false)" disabled="@_busy">✖ رد</button>
+                            @if (!string.IsNullOrEmpty(d.ApiKey))
+                            {
+                                <button class="apv-btn" @onclick="() => ShowKey(d)">🔑 کلید</button>
+                            }
+                            @if (d.HasApiKey)
+                            {
+                                <button class="apv-btn" @onclick="() => PushKey(d)" disabled="@_busy || d.KeyRefreshPending">📤 ارسال کلید</button>
+                            }
+                        }
+                        else if (d.Status == "Rejected")
+                        {
+                            <button class="apv-btn apv-btn-warn" @onclick="() => OpenReset(d)" disabled="@_busy">♻ اجازهٔ ثبت‌نام مجدد</button>
+                        }
+                        else if (d.Status == "LegacyKeyless")
+                        {
+                            <span style="font-size:12px;color:#6b7280;line-height:1.8">
+                                فریمور قدیمی است و کلید ندارد؛ داده‌اش فعلاً پذیرفته می‌شود. برای امن‌شدن، فریمور جدید را نصب کنید.
+                            </span>
+                        }
+                        else
+                        {
+                            @if (!string.IsNullOrEmpty(d.ApiKey))
+                            {
+                                <button class="apv-btn" @onclick="() => ShowKey(d)">🔑 کلید</button>
+                            }
+                            <button class="apv-btn" @onclick="() => PushKey(d)" disabled="@_busy || d.KeyRefreshPending">📤 ارسال کلید به دستگاه</button>
+                            <button class="apv-btn" @onclick="() => ResetKey(d)" disabled="@_busy">🔁 بازنشانی کلید</button>
+                        }
+                    </div>
+                </div>
+            }
+        </div>
+    }
+</div>
+
+@if (_review is not null)
+{
+    <div class="apv-overlay" @onclick="() => _review = null">
+        <div class="apv-modal" @onclick:stopPropagation>
+            <div class="apv-mh">
+                <span>@(_review.Approve ? "تأیید دستگاه" : "رد دستگاه") — @_review.Device.DeviceId</span>
+                <button @onclick="() => _review = null">&times;</button>
+            </div>
+            <div class="apv-mb">
+                @if (_review.Approve)
+                {
+                    <p>با تأیید، کلید این دستگاه معتبر می‌شود و از این لحظه داده‌هایش ذخیره و در صورتحساب استفاده می‌شود.</p>
+                }
+                else
+                {
+                    <p>با رد کردن، کلید باطل می‌شود و دستگاه تا «اجازهٔ ثبت‌نام مجدد» داده‌ای ارسال نخواهد کرد.</p>
+                }
+                <label style="font-weight:700;font-size:12.5px">یادداشت (اختیاری)</label>
+                <textarea @bind="_reviewNote" placeholder="مثلاً: MAC با برچسب دستگاه مطابقت ندارد"></textarea>
+            </div>
+            <div class="apv-mf">
+                <button class="apv-btn" @onclick="() => _review = null">انصراف</button>
+                <button class="apv-btn @(_review.Approve ? "apv-btn-ok" : "apv-btn-no")" @onclick="ConfirmReview" disabled="@_busy">
+                    @(_busy ? "…" : _review.Approve ? "تأیید کن" : "رد کن")
+                </button>
+            </div>
+        </div>
+    </div>
+}
+
+@if (_issuedKey is not null)
+{
+    <div class="apv-overlay" @onclick="() => _issuedKey = null">
+        <div class="apv-modal" @onclick:stopPropagation>
+            <div class="apv-mh">
+                <span>🔑 کلید دستگاه @_issuedDeviceId</span>
+                <button @onclick="() => _issuedKey = null">&times;</button>
+            </div>
+            <div class="apv-mb">
+                <p>این کلید همان کلیدی است که دستگاه در اولین اتصال گرفته است. اگر لازم شد دستی وارد کنید، از همین مقدار استفاده کنید:</p>
+                <div class="apv-key">@_issuedKey</div>
+                <div class="apv-note">این کلید از روی شناسهٔ دستگاه و کلید سرور ساخته می‌شود؛ فقط برای سوپر ادمین قابل مشاهده است.</div>
+            </div>
+            <div class="apv-mf">
+                <button class="apv-btn" @onclick="CopyKey">📋 کپی</button>
+                <button class="apv-btn apv-btn-ok" @onclick="() => _issuedKey = null">بستن</button>
+            </div>
+        </div>
+    </div>
+}
+
+@if (_resetTarget is not null)
+{
+    <div class="apv-overlay" @onclick="() => _resetTarget = null">
+        <div class="apv-modal" @onclick:stopPropagation>
+            <div class="apv-mh"><span>اجازهٔ ثبت‌نام مجدد</span><button @onclick="() => _resetTarget = null">&times;</button></div>
+            <div class="apv-mb">
+                <p>کلید فعلی پاک می‌شود و دستگاه باید در اتصال بعدی دوباره ثبت‌نام کند؛ تأیید مجدد هم لازم است. برای دستگاه تعویض‌شده یا ریست‌شده استفاده کنید.</p>
+            </div>
+            <div class="apv-mf">
+                <button class="apv-btn" @onclick="() => _resetTarget = null">انصراف</button>
+                <button class="apv-btn apv-btn-warn" @onclick="ConfirmReset" disabled="@_busy">انجام بده</button>
+            </div>
+        </div>
+    </div>
+}
+
+@code {
+    private List<EnrollmentRow> _rows = new();
+    private bool _loading = true, _busy;
+    private string _tab = "Pending";
+    private ReviewState? _review;
+    private string _reviewNote = "";
+    private EnrollmentRow? _resetTarget;
+    private string? _issuedKey;
+    private string? _issuedDeviceId;
+    private System.Threading.Timer? _timer;
+
+    private static readonly (string Key, string Value)[] _tabs =
+    {
+        ("Pending", "در انتظار تأیید"),
+        ("Rejected", "ردشده"),
+        ("LegacyKeyless", "بدون کلید (فریمور قدیمی)"),
+        ("Approved", "تأییدشده")
+    };
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (!Auth.HasPermission(PermissionCodes.EnrollmentApprove)) return;
+        await Load();
+        _timer = new System.Threading.Timer(async _ =>
+        {
+            try { await InvokeAsync(Load); } catch { }
+        }, null, 15000, 15000);
+    }
+
+    private async Task Load()
+    {
+        try
+        {
+            _rows = await Http.GetFromJsonAsync<List<EnrollmentRow>>("api/v2/enrollment/requests") ?? new();
+        }
+        catch { Toast.ShowError("خطا در دریافت لیست دستگاه‌ها"); }
+        finally { _loading = false; StateHasChanged(); }
+    }
+
+    private List<EnrollmentRow> Filtered() => _rows.Where(r => r.Status == _tab).ToList();
+    private int CountOf(string tab) => _rows.Count(r => r.Status == tab);
+
+    private static string CardClass(EnrollmentRow d) => d.Status switch
+    {
+        "Pending" => "apv-card--pending",
+        "Rejected" => "apv-card--rejected",
+        "LegacyKeyless" => "apv-card--legacy",
+        _ => "apv-card--approved"
+    };
+
+    private static string BadgeClass(EnrollmentRow d) => d.Status switch
+    {
+        "Pending" => "apv-b-pending",
+        "Rejected" => "apv-b-rejected",
+        "LegacyKeyless" => "apv-b-legacy",
+        _ => "apv-b-approved"
+    };
+
+    private static string StatusText(EnrollmentRow d) => d.Status switch
+    {
+        "Pending" => d.HasApiKey ? "در انتظار تأیید" : "در انتظار ثبت‌نام",
+        "Rejected" => "ردشده",
+        "LegacyKeyless" => "بدون کلید",
+        _ => d.KeyConfirmedAt.HasValue ? "تأییدشده" : "تأییدشده · کلید تأیید نشده"
+    };
+
+    private static string V(double? v) => v.HasValue && v.Value > 0 ? $"{v.Value:0.0} V" : "—";
+    private static string W(double? w) => w.HasValue ? $"{w.Value:0.0} W" : "—";
+
+    private static string T(DateTime? t) =>
+        t.HasValue ? t.Value.ToPersianDateTime() : "—";
+
+    private static string ReasonText(string? reason) => reason switch
+    {
+        "FirstContact" => "· نخستین اتصال",
+        "KeyLost" => "· دستگاه کلید نداشت",
+        "InvalidKey" => "· کلید نامعتبر بود",
+        "KeyRecovered" => "· بازیابی خودکار کلید",
+        "AdminRefresh" => "· ارسال از طرف ادمین",
+        _ => ""
+    };
+
+    private static string ErrText(string? code) => code switch
+    {
+        "missing_api_key" => "کلید روی دستگاه نیست",
+        "invalid_api_key" => "کلید دستگاه با سرور نمی‌خواند",
+        "enrollment_rejected" => "درخواست این دستگاه رد شده است",
+        "enrollment_required" => "دستگاه باید دوباره ثبت‌نام کند",
+        "unknown_device" => "شمارهٔ دستگاه در سرور ثبت نشده است",
+        "device_inactive" => "دستگاه غیرفعال شده است",
+        _ => code ?? ""
+    };
+
+    private void OpenReview(EnrollmentRow d, bool approve)
+    {
+        _review = new ReviewState(d, approve);
+        _reviewNote = "";
+    }
+
+    private async Task ConfirmReview()
+    {
+        if (_review is null) return;
+        _busy = true; StateHasChanged();
+        try
+        {
+            var verb = _review.Approve ? "approve" : "reject";
+            var resp = await Http.PostAsJsonAsync($"api/v2/enrollment/{_review.Device.DeviceGuid}/{verb}",
+                new { note = _reviewNote });
+            if (!resp.IsSuccessStatusCode)
+            {
+                Toast.ShowError(await ReadError(resp));
+                return;
+            }
+
+            if (_review.Approve)
+            {
+                var ok = await resp.Content.ReadFromJsonAsync<ApproveResponse>();
+                if (!string.IsNullOrEmpty(ok?.ApiKey))
+                {
+                    _issuedKey = ok!.ApiKey;
+                    _issuedDeviceId = _review.Device.DeviceId;
+                }
+                Toast.ShowSuccess("دستگاه تأیید شد و کلیدش معتبر است");
+            }
+            else
+            {
+                Toast.ShowWarning("دستگاه رد و کلیدش باطل شد");
+            }
+            _review = null;
+            await Load();
+        }
+        catch { Toast.ShowError("خطا در ارتباط با سرور"); }
+        finally { _busy = false; StateHasChanged(); }
+    }
+
+    private void ShowKey(EnrollmentRow d)
+    {
+        if (string.IsNullOrEmpty(d.ApiKey)) return;
+        _issuedKey = d.ApiKey;
+        _issuedDeviceId = d.DeviceId;
+    }
+
+    private void OpenReset(EnrollmentRow d) => _resetTarget = d;
+
+    /// <summary>Queues the current key for delivery on the meter's next publish.</summary>
+    private async Task PushKey(EnrollmentRow d)
+    {
+        _busy = true; StateHasChanged();
+        try
+        {
+            var resp = await Http.PostAsync($"api/v2/enrollment/{d.DeviceGuid}/push-key", null);
+            if (resp.IsSuccessStatusCode)
+            {
+                Toast.ShowSuccess("کلید در صف ارسال قرار گرفت؛ دستگاه در پاسخ ارسال بعدی آن را می‌گیرد");
+                await Load();
+            }
+            else Toast.ShowError(await ReadError(resp));
+        }
+        catch { Toast.ShowError("خطا در ارتباط با سرور"); }
+        finally { _busy = false; StateHasChanged(); }
+    }
+
+    private async Task ConfirmReset()
+    {
+        if (_resetTarget is null) return;
+        _busy = true; StateHasChanged();
+        try
+        {
+            var resp = await Http.PostAsync($"api/v2/enrollment/{_resetTarget.DeviceGuid}/reset", null);
+            if (resp.IsSuccessStatusCode)
+            {
+                Toast.ShowSuccess("ثبت‌نام مجدد فعال شد");
+                _resetTarget = null;
+                await Load();
+            }
+            else Toast.ShowError(await ReadError(resp));
+        }
+        catch { Toast.ShowError("خطا در ارتباط با سرور"); }
+        finally { _busy = false; StateHasChanged(); }
+    }
+
+    private async Task ResetKey(EnrollmentRow d)
+    {
+        if (!await JS.InvokeAsync<bool>("confirm", $"کلید {d.DeviceId} بازنشانی شود؟ دستگاه باید دوباره ثبت‌نام کند.")) return;
+        _resetTarget = d;
+        await ConfirmReset();
+    }
+
+    private async Task CopyKey()
+    {
+        if (string.IsNullOrEmpty(_issuedKey)) return;
+        try { await JS.InvokeVoidAsync("navigator.clipboard.writeText", _issuedKey); Toast.ShowSuccess("کپی شد"); }
+        catch { Toast.ShowWarning("کپی خودکار ممکن نشد؛ مقدار را دستی انتخاب کنید"); }
+    }
+
+    private static async Task<string> ReadError(HttpResponseMessage resp)
+    {
+        try
+        {
+            var json = await resp.Content.ReadAsStringAsync();
+            var doc = System.Text.Json.JsonDocument.Parse(json);
+            if (doc.RootElement.TryGetProperty("error", out var e)) return e.GetString() ?? "خطا";
+        }
+        catch { }
+        return $"خطا در انجام عملیات (کد {(int)resp.StatusCode})";
+    }
+
+    public void Dispose() => _timer?.Dispose();
+
+    private record ReviewState(EnrollmentRow Device, bool Approve);
+
+    public class EnrollmentRow
+    {
+        public Guid DeviceGuid { get; set; }
+        public string DeviceId { get; set; } = "";
+        public string DisplayName { get; set; } = "";
+        public string CenterName { get; set; } = "";
+        public int PhaseCount { get; set; }
+        public bool IsActive { get; set; }
+        public string? Location { get; set; }
+        public DateTime? LastSeenAt { get; set; }
+        public string? RegisteredMac { get; set; }
+        public string? MacAddress { get; set; }
+        public bool MacMismatch { get; set; }
+        public string? LastMacSeen { get; set; }
+        public bool HasApiKey { get; set; }
+        public bool KeyApproved { get; set; }
+        public DateTime? KeyIssuedAt { get; set; }
+        public DateTime? KeyApprovedAt { get; set; }
+        public DateTime? KeyDeliveredAt { get; set; }
+        public DateTime? KeyConfirmedAt { get; set; }
+        public bool KeyRefreshPending { get; set; }
+        public string? LastAuthError { get; set; }
+        public string? Reason { get; set; }
+        public string? ApiKey { get; set; }
+        public string Status { get; set; } = "";
+        public DateTime? RequestedAt { get; set; }
+        public string? RequestedIp { get; set; }
+        public string? LastIp { get; set; }
+        public int PublishCount { get; set; }
+        public Sample Sample { get; set; } = new();
+        public DateTime? ReviewedAt { get; set; }
+        public string? ReviewedBy { get; set; }
+        public string? ReviewNote { get; set; }
+    }
+
+    public class Sample
+    {
+        public double? VoltageA { get; set; }
+        public double? CurrentA { get; set; }
+        public double? PowerA { get; set; }
+        public double? VoltageB { get; set; }
+        public double? CurrentB { get; set; }
+        public double? PowerB { get; set; }
+        public double? VoltageC { get; set; }
+        public double? CurrentC { get; set; }
+        public double? PowerC { get; set; }
+        public double? Frequency { get; set; }
+        public double? Temperature { get; set; }
+        public double? TotalPower { get; set; }
+    }
+
+    public class ApproveResponse
+    {
+        public string DeviceId { get; set; } = "";
+        public string? ApiKey { get; set; }
+    }
+}
+}

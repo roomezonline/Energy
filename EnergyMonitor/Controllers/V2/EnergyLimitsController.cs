@@ -1,4 +1,5 @@
 using EnergyMonitor.Data;
+using EnergyMonitor.Domain.Security;
 using EnergyMonitor.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -6,7 +7,7 @@ using Microsoft.EntityFrameworkCore;
 
 namespace EnergyMonitor.Controllers.V2;
 
-[Authorize]
+[Authorize(Policy = PermissionCodes.LimitView)]
 [ApiController]
 [Route("api/v2/limits")]
 public class EnergyLimitsController : ControllerBase
@@ -16,17 +17,19 @@ public class EnergyLimitsController : ControllerBase
 
     private readonly AppDbContext _db;
     private readonly ICurrentUserService _currentUser;
+    private readonly ICenterAccess _access;
 
-    public EnergyLimitsController(AppDbContext db, ICurrentUserService currentUser)
+    public EnergyLimitsController(AppDbContext db, ICurrentUserService currentUser, ICenterAccess access)
     {
         _db = db;
         _currentUser = currentUser;
+        _access = access;
     }
 
     [HttpGet("by-center/{centerId:guid}")]
     public async Task<IActionResult> GetByCenter(Guid centerId, [FromQuery] string? deviceId)
     {
-        if (!_currentUser.CanAccessCenter(centerId)) return Forbid();
+        if (!await _access.CanAccessCenterAsync(centerId)) return Forbid();
         var query = _db.EnergyLimits.AsNoTracking().Where(l => l.CenterId == centerId);
         if (!string.IsNullOrEmpty(deviceId))
         {
@@ -44,12 +47,13 @@ public class EnergyLimitsController : ControllerBase
         return Ok(list);
     }
 
+    [Authorize(Policy = PermissionCodes.LimitManage)]
     [HttpPost]
     public async Task<IActionResult> Create([FromBody] LimitRequest request)
     {
         if (request.CenterId == Guid.Empty)
             return BadRequest(new { error = "شناسه مرکز الزامی است" });
-        if (!_currentUser.CanAccessCenter(request.CenterId)) return Forbid();
+        if (!await _access.CanAccessCenterAsync(request.CenterId)) return Forbid();
 
         var validationError = Validate(request);
         if (validationError is not null) return BadRequest(new { error = validationError });
@@ -79,12 +83,13 @@ public class EnergyLimitsController : ControllerBase
         return Ok(limit);
     }
 
+    [Authorize(Policy = PermissionCodes.LimitManage)]
     [HttpPut("{id:guid}")]
     public async Task<IActionResult> Update(Guid id, [FromBody] LimitRequest request)
     {
         var limit = await _db.EnergyLimits.FindAsync(id);
         if (limit is null) return NotFound();
-        if (!_currentUser.CanAccessCenter(limit.CenterId)) return Forbid();
+        if (!await _access.CanAccessCenterAsync(limit.CenterId)) return Forbid();
 
         var validationError = Validate(request);
         if (validationError is not null) return BadRequest(new { error = validationError });
@@ -108,12 +113,13 @@ public class EnergyLimitsController : ControllerBase
         return Ok(limit);
     }
 
+    [Authorize(Policy = PermissionCodes.LimitManage)]
     [HttpDelete("{id:guid}")]
     public async Task<IActionResult> Delete(Guid id)
     {
         var limit = await _db.EnergyLimits.FindAsync(id);
         if (limit is null) return NotFound();
-        if (!_currentUser.CanAccessCenter(limit.CenterId)) return Forbid();
+        if (!await _access.CanAccessCenterAsync(limit.CenterId)) return Forbid();
         _db.EnergyLimits.Remove(limit);
         await _db.SaveChangesAsync();
         return NoContent();

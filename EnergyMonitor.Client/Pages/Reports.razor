@@ -409,6 +409,13 @@
     private bool _needsDailyChartRender;
     private bool _needsMonthlyChartRender;
 
+    /// <summary>Deep link from a device card / quick search: <c>/reports?center=…&amp;device=…</c>.</summary>
+    [Microsoft.AspNetCore.Components.SupplyParameterFromQuery(Name = "center")]
+    public Guid? QueryCenter { get; set; }
+
+    [Microsoft.AspNetCore.Components.SupplyParameterFromQuery(Name = "device")]
+    public string? QueryDevice { get; set; }
+
     protected override async Task OnInitializedAsync()
     {
         try { _centers = await Http.GetFromJsonAsync<List<CenterRef>>("api/v2/centers") ?? new(); } catch { }
@@ -417,7 +424,14 @@
             var allowed = Auth.CurrentUser.CenterIds;
             _centers = _centers.Where(c => allowed.Contains(c.Id)).ToList();
         }
-        if (_centers.Count == 0) { _error = "هیچ مرکزی یافت نشد"; _loaded = true; }
+        if (_centers.Count == 0) { _error = "هیچ مرکزی یافت نشد"; _loaded = true; return; }
+
+        if (QueryCenter is Guid centerId && _centers.Any(c => c.Id == centerId))
+        {
+            await SelectCenterAsync(centerId);
+            if (!string.IsNullOrWhiteSpace(QueryDevice) && _devices.Any(d => d.DeviceId == QueryDevice))
+                _selectedDeviceId = QueryDevice!;
+        }
     }
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
@@ -438,6 +452,14 @@
                 _cmpTo2 = $"{_currentYear - 1:D4}/12/29";
                 StateHasChanged();
                 await JS.InvokeVoidAsync("initJalaliDatepicker");
+
+                // A deep-linked report opens its data immediately instead of waiting for
+                // the user to press the calculate button again.
+                if (_selectedCenterId != Guid.Empty)
+                {
+                    StateHasChanged();
+                    await LoadData();
+                }
             }
             catch { }
         }
@@ -446,27 +468,29 @@
     private async Task OnCenterChange(ChangeEventArgs e)
     {
         var val = e.Value?.ToString() ?? "";
-        if (string.IsNullOrEmpty(val))
-        {
-            _selectedCenterId = Guid.Empty;
-            _selectedDeviceId = "";
-            _devices = new();
-            _dailyData = null; _peakData = null; _monthlyData = null; _comparisonData = null;
-            _loaded = false; _error = null;
-            StateHasChanged();
-            return;
-        }
+        if (string.IsNullOrEmpty(val)) { await SelectCenterAsync(Guid.Empty); return; }
+        if (Guid.TryParse(val, out var centerId)) await SelectCenterAsync(centerId);
+    }
 
-        _selectedCenterId = Guid.Parse(val);
+    private async Task SelectCenterAsync(Guid centerId)
+    {
+        _selectedCenterId = centerId;
         _selectedDeviceId = "";
         _devices = new();
         _dailyData = null; _peakData = null; _monthlyData = null; _comparisonData = null;
         _loaded = false; _error = null;
+
+        if (centerId == Guid.Empty)
+        {
+            StateHasChanged();
+            return;
+        }
+
         _loadingDevices = true;
         StateHasChanged();
         try
         {
-            _devices = await Http.GetFromJsonAsync<List<DeviceInfoDto>>($"api/v2/devices/by-center/{_selectedCenterId}") ?? new();
+            _devices = await Http.GetFromJsonAsync<List<DeviceInfoDto>>($"api/v2/devices/by-center/{centerId}") ?? new();
         }
         catch { }
         _loadingDevices = false;

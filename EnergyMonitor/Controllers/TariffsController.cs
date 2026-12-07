@@ -1,6 +1,7 @@
 using System.ComponentModel.DataAnnotations;
 using EnergyMonitor.Data;
 using EnergyMonitor.Domain.Enums;
+using EnergyMonitor.Domain.Security;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -66,6 +67,7 @@ public class TariffsController : ControllerBase
         return true;
     }
 
+    [Authorize(Policy = PermissionCodes.BillingManage)]
     [HttpPost]
     public async Task<IActionResult> Create([FromBody] TariffDto dto)
     {
@@ -108,6 +110,7 @@ public class TariffsController : ControllerBase
         return CreatedAtAction(nameof(Get), new { id = tariff.Id }, tariff);
     }
 
+    [Authorize(Policy = PermissionCodes.BillingManage)]
     [HttpPut("{id:guid}")]
     public async Task<IActionResult> Update(Guid id, [FromBody] TariffDto dto)
     {
@@ -152,6 +155,7 @@ public class TariffsController : ControllerBase
         return Ok(tariff);
     }
 
+    [Authorize(Policy = PermissionCodes.BillingManage)]
     [HttpDelete("{id:guid}")]
     public async Task<IActionResult> Delete(Guid id)
     {

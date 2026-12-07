@@ -116,8 +116,9 @@ public class BillingService : IBillingService
         // Resolve effective consumer type code (center override > tariff consumer type)
         var effectiveConsumerTypeCode = center.ConsumerTypeCode ?? tariff?.ConsumerTypeCode;
 
-        // Fetch consumption data
-        List<EnergySnapshotRowDto> snaps;
+        // Consumption is streamed per device and folded straight into the totals. The old
+        // version materialised every row of every device first: a yearly invoice means
+        // millions of 15-second rows, held in memory at once, on a shared database host.
         List<string> pfDeviceIds = new();
         var devicesInScope = new List<Device>();
         if (!string.IsNullOrEmpty(request.DeviceId))
@@ -125,7 +126,6 @@ public class BillingService : IBillingService
             var device = await _deviceRepo.GetByDeviceIdAsync(request.DeviceId, ct);
             if (device is null || device.CenterId != center.Id)
                 throw new InvalidOperationException("دستگاه مشخص شده برای این مرکز یافت نشد");
-            snaps = (await _snapshotReader.GetRangeAsync(device.DeviceId, fromUtc, toUtc, ct)).ToList();
             pfDeviceIds.Add(device.DeviceId);
             devicesInScope.Add(device);
         }
@@ -135,14 +135,8 @@ public class BillingService : IBillingService
                 .Where(d => d.IsActive).ToList();
             if (activeDevices.Count == 0)
                 throw new InvalidOperationException("مرکز فاقد دستگاه فعال است");
-            snaps = new List<EnergySnapshotRowDto>();
-            foreach (var d in activeDevices)
-            {
-                var dSnaps = await _snapshotReader.GetRangeAsync(d.DeviceId, fromUtc, toUtc, ct);
-                snaps.AddRange(dSnaps);
-                pfDeviceIds.Add(d.DeviceId);
-            }
             devicesInScope.AddRange(activeDevices);
+            pfDeviceIds.AddRange(activeDevices.Select(d => d.DeviceId));
         }
 
         // Aggregate consumption in a single pass. Every row is classified exactly once,
@@ -156,47 +150,50 @@ public class BillingService : IBillingService
         var phaseC = new PhasePeriodKWh();
         var daily = new Dictionary<DateTime, (decimal Off, decimal Mid, decimal Peak)>();
 
-        foreach (var snap in snaps)
+        foreach (var billingDeviceId in devicesInScope.Select(d => d.DeviceId).Distinct(StringComparer.Ordinal))
         {
-            // Two independent sanity limits: the old code applied the 5000 bound meant for
-            // kWh deltas to the peak power in WATTS as well, so every site drawing more
-            // than 5 kW had its demand silently replaced by 0.
-            var deltaA = Sanitize(snap.DeltaA, MaxRowDeltaKWh);
-            var deltaB = Sanitize(snap.DeltaB, MaxRowDeltaKWh);
-            var deltaC = Sanitize(snap.DeltaC, MaxRowDeltaKWh);
-            var totalDelta = deltaA + deltaB + deltaC;
-
-            if (totalDelta <= 0.0001m) continue;
-
-            var iran = TimeZoneInfo.ConvertTimeFromUtc(snap.Timestamp, iranTz);
-            var dayKey = iran.Date;
-            daily.TryGetValue(dayKey, out var day);
-
-            totalA += deltaA;
-            totalB += deltaB;
-            totalC += deltaC;
-
-            var period = ClassifyHour(iran, tariff, typeConfig);
-            if (period == 0)
+            await foreach (var snap in _snapshotReader.StreamRangeAsync(billingDeviceId, fromUtc, toUtc, ct))
             {
-                offPeakTotal += totalDelta;
-                phaseA.OffPeak += deltaA; phaseB.OffPeak += deltaB; phaseC.OffPeak += deltaC;
-                day.Off += totalDelta;
-            }
-            else if (period == 1)
-            {
-                midPeakTotal += totalDelta;
-                phaseA.MidPeak += deltaA; phaseB.MidPeak += deltaB; phaseC.MidPeak += deltaC;
-                day.Mid += totalDelta;
-            }
-            else
-            {
-                peakTotal += totalDelta;
-                phaseA.Peak += deltaA; phaseB.Peak += deltaB; phaseC.Peak += deltaC;
-                day.Peak += totalDelta;
-            }
+                // Two independent sanity limits: the old code applied the 5000 bound meant for
+                // kWh deltas to the peak power in WATTS as well, so every site drawing more
+                // than 5 kW had its demand silently replaced by 0.
+                var deltaA = Sanitize(snap.DeltaA, MaxRowDeltaKWh);
+                var deltaB = Sanitize(snap.DeltaB, MaxRowDeltaKWh);
+                var deltaC = Sanitize(snap.DeltaC, MaxRowDeltaKWh);
+                var totalDelta = deltaA + deltaB + deltaC;
 
-            daily[dayKey] = day;
+                if (totalDelta <= 0.0001m) continue;
+
+                var iran = TimeZoneInfo.ConvertTimeFromUtc(snap.Timestamp, iranTz);
+                var dayKey = iran.Date;
+                daily.TryGetValue(dayKey, out var day);
+
+                totalA += deltaA;
+                totalB += deltaB;
+                totalC += deltaC;
+
+                var period = ClassifyHour(iran, tariff, typeConfig);
+                if (period == 0)
+                {
+                    offPeakTotal += totalDelta;
+                    phaseA.OffPeak += deltaA; phaseB.OffPeak += deltaB; phaseC.OffPeak += deltaC;
+                    day.Off += totalDelta;
+                }
+                else if (period == 1)
+                {
+                    midPeakTotal += totalDelta;
+                    phaseA.MidPeak += deltaA; phaseB.MidPeak += deltaB; phaseC.MidPeak += deltaC;
+                    day.Mid += totalDelta;
+                }
+                else
+                {
+                    peakTotal += totalDelta;
+                    phaseA.Peak += deltaA; phaseB.Peak += deltaB; phaseC.Peak += deltaC;
+                    day.Peak += totalDelta;
+                }
+
+                daily[dayKey] = day;
+            }
         }
 
         var periodDetails = new List<BillingPeriodDetail>();
@@ -245,10 +242,10 @@ public class BillingService : IBillingService
         if (totalKWh > 0 && maxDemandKW <= 0)
             warnings.Add("داده‌ی توان برای محاسبه‌ی دیماند کافی نبود؛ دیماند صفر در نظر گرفته شد.");
 
-        // Calibration gate: consumption from a device whose calibration has not been
-        // validated is an estimate, not a billable measurement. A calibration that has
-        // expired is treated exactly like a missing one: the meter's accuracy is no longer
-        // attested, and billing on it would be billing on an assumption.
+        // Reference-certificate status. This is NOT a billing gate any more: the numbers
+        // come from the meter's own multiplicative calibration, which is applied before
+        // publishing, so they are billable without a certificate. The warning only tells the
+        // operator that issuing an invoice will require an explicit acknowledgement.
         var nowUtc = DateTime.UtcNow;
         var uncalibratedDeviceIds = devicesInScope
             .Where(d => !d.IsCalibrated)
@@ -256,7 +253,8 @@ public class BillingService : IBillingService
             .Distinct()
             .ToList();
         if (uncalibratedDeviceIds.Count > 0)
-            warnings.Add("کالیبراسیون این دستگاه‌ها تأیید نشده است و اعداد قابل استناد برای صورت‌حساب نیستند: "
+            warnings.Add("این دستگاه‌ها گواهی کنتور مرجع ندارند (ضریب کالیبراسیون دستی مبنای اعداد است؛ "
+                         + "هنگام صدور صورت‌حساب، پذیرش دستی ثبت می‌شود): "
                          + string.Join("، ", uncalibratedDeviceIds));
 
         var expiredCalibrationDeviceIds = devicesInScope
@@ -266,17 +264,24 @@ public class BillingService : IBillingService
             .Distinct()
             .ToList();
         if (expiredCalibrationDeviceIds.Count > 0)
-            warnings.Add("اعتبار کالیبراسیون این دستگاه‌ها منقضی شده است و تا کالیبراسیون مجدد قابل صورت‌حساب نیستند: "
+            warnings.Add("گواهی مرجع این دستگاه‌ها منقضی شده است (ضریب دستی همچنان اعمال می‌شود؛ "
+                         + "برای صدور، پذیرش دستی یا تمدید گواهی لازم است): "
                          + string.Join("، ", expiredCalibrationDeviceIds));
 
         // Period completeness: calibration proves the meter counts correctly; this proves
         // it was actually reporting for the whole period. One grouped SQL query per device
         // (hourly counts), so a month is ~720 rows/device instead of every timestamp.
+        //
+        // Recovered periods count as measured: an outage whose energy was rebuilt from the
+        // meter's cumulative counter was measured by the meter, only delivered late. Without
+        // this, a 3-hour outage blocked the invoice even though every kWh of it was in the
+        // database.
         var dataQuality = new List<DataCompletenessResult>();
         foreach (var dev in devicesInScope.DistinctBy(d => d.DeviceId))
         {
             var hourly = await _snapshotReader.GetHourlySnapshotCountsAsync(dev.DeviceId, fromUtc, toUtc, ct);
-            dataQuality.Add(DataCompletenessEngine.Evaluate(dev.DeviceId, hourly, fromUtc, toUtc));
+            var recovered = await _snapshotReader.GetRecoveredPeriodsAsync(dev.DeviceId, fromUtc, toUtc, ct);
+            dataQuality.Add(DataCompletenessEngine.Evaluate(dev.DeviceId, hourly, fromUtc, toUtc, null, recovered));
         }
 
         var incompleteDevices = dataQuality.Where(q => !q.IsComplete).ToList();
@@ -285,6 +290,16 @@ public class BillingService : IBillingService
             warnings.Add("دادهٔ این دستگاه‌ها در کل دوره کامل نیست؛ صورت‌حساب قطعی برای آن‌ها صادر نمی‌شود: "
                          + string.Join("، ", incompleteDevices.Select(q =>
                              $"{q.DeviceId} (پوشش {q.CoveragePercent:0.#}٪، بزرگ‌ترین شکاف {q.MaxGapHours:0.##} ساعت)")));
+        }
+
+        // Recovered data is billable but must never be silent: the invoice states which
+        // hours were delivered late and how much energy they carried.
+        var recoveredDevices = dataQuality.Where(q => q.RecoveredHours > 0).ToList();
+        if (recoveredDevices.Count > 0)
+        {
+            warnings.Add("بخشی از انرژی این دوره با تأخیر (بازیابی‌شده) ثبت شده است و در پوشش داده لحاظ شد: "
+                         + string.Join("، ", recoveredDevices.Select(q =>
+                             $"{q.DeviceId} ({q.RecoveredHours:0.#} ساعت، {q.RecoveredKWh:0.###} kWh)")));
         }
 
         // Build result
@@ -336,30 +351,61 @@ public class BillingService : IBillingService
 
                 if (consumerType?.BillingModel == BillingModel.Tiered)
                 {
-                    // === Tiered billing (Residential, etc.) ===
+                    // === Official residential (خانگی) billing ===
+                    //
+                    // The tariff is not a single ladder: the circular has one table per
+                    // region + season + consumption bracket. The rows live in
+                    // ResidentialTariffBands, so the calculation is fully data-driven and
+                    // every invoice line can be traced back to a row in that table.
                     var supplyCost = yearlyBaseRate.SupplyCostPerKwh;
                     result.SupplyCostPerKwh = supplyCost;
 
-                    var pattern = center.ConsumptionPatternKWh ?? typeConfig.ConsumptionPatternKWh;
-                    result.ConsumptionPatternKWh = pattern;
+                    result.MonthlyFixedFee = typeConfig.MonthlyFixedFee > 0
+                        ? typeConfig.MonthlyFixedFee
+                        : tariff.MonthlyFixedFee;
 
-                    result.MonthlyFixedFee = typeConfig.MonthlyFixedFee > 0 ? typeConfig.MonthlyFixedFee : tariff.MonthlyFixedFee;
-                    result.MonthlyFixedFeeTotal = totalMonths > 0 ? result.MonthlyFixedFee * totalMonths : result.MonthlyFixedFee;
+                    // آبونمان is a monthly amount; the fallback (no band table) prorates it
+                    // by days/30. When the official bands are present, ApplyResidentialBilling
+                    // replaces this with an exact per-Persian-month charge.
+                    result.MonthlyFixedFeeTotal = totalDays > 0
+                        ? Math.Round(result.MonthlyFixedFee * totalDays / 30m, 0)
+                        : result.MonthlyFixedFee;
+
                     result.ReactivePenaltyThreshold = typeConfig.ReactivePenaltyThreshold;
                     result.ReactivePenaltyMultiplier = typeConfig.ReactivePenaltyMultiplier;
                     result.TaxPercent = (int)typeConfig.TaxPercent;
 
-                    var numMonths = totalMonths > 0 ? totalMonths : 1;
-                    var monthlyKWh = totalKWh / numMonths;
+                    var regionCode = string.IsNullOrWhiteSpace(center.ResidentialRegionCode)
+                        ? "NORMAL"
+                        : center.ResidentialRegionCode!;
 
-                    if (typeConfig.TieredRates.Count > 0 && pattern.HasValue && pattern > 0)
+                    var residentialBands = await _tariffRepo.GetResidentialBandsAsync(resolvedYear ?? periodYear, ct);
+
+                    if (residentialBands.Count > 0)
                     {
-                        result.HasTieredRates = true;
-                        ApplyTieredRatesMonthly(result, typeConfig.TieredRates.ToList(), supplyCost, monthlyKWh, numMonths);
+                        ApplyResidentialBilling(
+                            result, residentialBands, regionCode, supplyCost, typeConfig,
+                            fromPersian, toPersian, pc, daily);
                     }
                     else
                     {
-                        result.EnergyCost = Math.Round(totalKWh * supplyCost, 0);
+                        // Legacy fallback: no official band table seeded for this year yet.
+                        // Keep the old single-pattern model so an invoice is still produced.
+                        var pattern = center.ConsumptionPatternKWh ?? typeConfig.ConsumptionPatternKWh;
+                        result.ConsumptionPatternKWh = pattern;
+
+                        var numMonths = totalMonths > 0 ? totalMonths : 1;
+                        var monthlyKWh = totalKWh / numMonths;
+
+                        if (typeConfig.TieredRates.Count > 0 && pattern.HasValue && pattern > 0)
+                        {
+                            result.HasTieredRates = true;
+                            ApplyTieredRatesMonthly(result, typeConfig.TieredRates.ToList(), supplyCost, monthlyKWh, numMonths);
+                        }
+                        else
+                        {
+                            result.EnergyCost = Math.Round(totalKWh * supplyCost, 0);
+                        }
                     }
 
                     // Per-phase cost (proportional to each phase's share of total consumption)
@@ -370,7 +416,7 @@ public class BillingService : IBillingService
                         result.PhaseCCost = result.EnergyCost - result.PhaseACost - result.PhaseBCost;
                     }
 
-                    // For tiered billing, all periods use the same supply cost
+                    // For residential billing, all periods use the same supply cost.
                     effOffPeakRate = effMidPeakRate = effPeakRate = supplyCost;
                     result.OffPeakRate = result.MidPeakRate = result.PeakRate = supplyCost;
 
@@ -569,22 +615,296 @@ public class BillingService : IBillingService
             }
 
             // === Toll (عوارض) ===
-            var tollBase = result.EnergyCost + result.MonthlyFixedFeeTotal + result.DemandCost + result.ReactivePenalty + result.PeakPenalty + result.Article16Cost - result.OffPeakDiscount;
-            if (tollBase < 0) tollBase = 0;
-            var tollPercent = typeConfig?.TollPercent ?? 10m;
-            result.TollPercent = tollPercent;
-            result.TollAmount = Math.Round(tollBase * tollPercent / 100m, 0);
-
-            // === Totals ===
-            result.SubTotal = tollBase;
-            result.TaxAmount = Math.Round((result.SubTotal + result.TollAmount) * result.TaxPercent / 100m, 0);
-            result.GrandTotal = result.SubTotal + result.TollAmount + result.TaxAmount;
+            ApplyTollAndTax(result, typeConfig?.TollPercent ?? 10m);
 
             // === Build editable items ===
             BuildEditableItems(result);
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// Splits a billing period into Persian-calendar month slices. The official residential
+    /// tariff is defined per month (and per season), so a 3-month invoice must not be treated
+    /// as one giant block: Khordad–Shahrivar have a different pattern from the cold months.
+    /// </summary>
+    private static List<(int Year, int Month, DateTime Start, DateTime End, int Days)> SplitByPersianMonth(
+        DateTime from, DateTime to, System.Globalization.PersianCalendar pc)
+    {
+        var segments = new List<(int, int, DateTime, DateTime, int)>();
+        var cursor = from.Date;
+        var end = to.Date;
+
+        while (cursor < end)
+        {
+            var year = pc.GetYear(cursor);
+            var month = pc.GetMonth(cursor);
+            var monthStart = pc.ToDateTime(year, month, 1, 0, 0, 0, 0);
+            var nextMonth = month == 12
+                ? pc.ToDateTime(year + 1, 1, 1, 0, 0, 0, 0)
+                : pc.ToDateTime(year, month + 1, 1, 0, 0, 0, 0);
+
+            var segStart = cursor > monthStart ? cursor : monthStart;
+            var segEnd = end < nextMonth ? end : nextMonth;
+            var days = (segEnd - segStart).Days;
+            if (days > 0) segments.Add((year, month, segStart, segEnd, days));
+
+            cursor = segEnd;
+        }
+
+        return segments;
+    }
+
+    /// <summary>
+    /// Applies the official 1405 residential tables month by month.
+    ///
+    /// For each Persian month:
+    ///  • hot months are Khordad–Shahrivar (months 3–6), everything else is cold;
+    ///  • the pattern is 200 kWh (cold) or 300 kWh (hot) in the normal region and is read
+    ///    from the WithinPattern rows themselves, so it is editable in the database;
+    ///  • the month's kWh is normalised to a 30-day month before the pattern comparison and
+    ///    the band split, then scaled back to the real number of days;
+    ///  • above the pattern the OverPattern table for that consumption bracket is applied to
+    ///    the whole month, exactly as the circular does (it is not "only the excess").
+    /// </summary>
+    internal static void ApplyResidentialBilling(
+        BillingCalculationResult result,
+        List<ResidentialTariffBand> allBands,
+        string regionCode,
+        decimal supplyCost,
+        ConsumerTypeYearlyConfig typeConfig,
+        DateTime fromPersian,
+        DateTime toPersian,
+        System.Globalization.PersianCalendar pc,
+        Dictionary<DateTime, (decimal Off, decimal Mid, decimal Peak)> daily)
+    {
+        result.IsResidential = true;
+        result.ResidentialRegionCode = regionCode;
+        result.HasTieredRates = true;
+
+        var segments = SplitByPersianMonth(fromPersian, toPersian, pc);
+        decimal totalActualKWh = 0;
+        decimal totalEnergyCost = 0;
+        decimal fixedFeeTotal = 0;
+        var anyOverPattern = false;
+        var seasonsSeen = new HashSet<string>(StringComparer.Ordinal);
+        decimal? lastPattern = null;
+
+        foreach (var seg in segments)
+        {
+            // آبونمان is a monthly amount. A full Persian month is charged once, whether it
+            // has 29 or 31 days; a partial month is prorated by the days it actually covers.
+            // This matches the utility, which does not turn a 31-day month into 31/30 of the
+            // monthly fee. Charging it per month is also why a 3-month invoice is not simply
+            // three times the fee of a 30-day month.
+            var segMonthStart = pc.ToDateTime(seg.Year, seg.Month, 1, 0, 0, 0, 0);
+            var segNextMonth = seg.Month == 12
+                ? pc.ToDateTime(seg.Year + 1, 1, 1, 0, 0, 0, 0)
+                : pc.ToDateTime(seg.Year, seg.Month + 1, 1, 0, 0, 0, 0);
+            var daysInMonth = (segNextMonth - segMonthStart).Days;
+            var isFullMonth = seg.Start == segMonthStart && seg.End == segNextMonth;
+            fixedFeeTotal += isFullMonth || daysInMonth <= 0
+                ? result.MonthlyFixedFee
+                : result.MonthlyFixedFee * seg.Days / daysInMonth;
+
+            decimal monthKWh = 0;
+            foreach (var kv in daily)
+            {
+                if (kv.Key >= seg.Start && kv.Key < seg.End)
+                    monthKWh += kv.Value.Off + kv.Value.Mid + kv.Value.Peak;
+            }
+
+            if (monthKWh <= 0) continue;
+
+            var norm = monthKWh * 30m / seg.Days;
+            var scale = seg.Days / 30m;
+
+            var season = seg.Month >= 3 && seg.Month <= 6 ? "Hot" : "Cold";
+            seasonsSeen.Add(season);
+
+            // Region + season family. Hot-region centres use the normal table in the
+            // non-hot months, exactly as the circular's table header states.
+            var family = allBands
+                .Where(b => b.RegionCode.Equals(regionCode, StringComparison.OrdinalIgnoreCase)
+                            && b.Season.Equals(season, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+
+            if (family.Count == 0 && season == "Cold")
+                family = allBands
+                    .Where(b => b.RegionCode.Equals("NORMAL", StringComparison.OrdinalIgnoreCase)
+                                && b.Season.Equals("Cold", StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+
+            if (family.Count == 0)
+                family = allBands
+                    .Where(b => b.RegionCode.Equals("NORMAL", StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+
+            var within = family
+                .Where(b => b.Scenario.Equals("WithinPattern", StringComparison.OrdinalIgnoreCase))
+                .OrderBy(b => b.BandFromKWh)
+                .ToList();
+
+            var pattern = within.Count > 0
+                ? within.Max(b => b.PatternToKWh)
+                : (typeConfig.ConsumptionPatternKWh ?? (season == "Hot" ? 300m : 200m));
+            if (pattern <= 0) pattern = season == "Hot" ? 300m : 200m;
+            lastPattern = pattern;
+
+            List<ResidentialTariffBand> rows;
+            bool overPattern;
+
+            if (norm <= pattern)
+            {
+                rows = within;
+                overPattern = false;
+            }
+            else
+            {
+                overPattern = true;
+                anyOverPattern = true;
+
+                rows = family
+                    .Where(b => b.Scenario.Equals("OverPattern", StringComparison.OrdinalIgnoreCase)
+                                && norm > b.PatternFromKWh
+                                && (b.PatternToKWh == 0 || norm <= b.PatternToKWh))
+                    .OrderBy(b => b.BandFromKWh)
+                    .ToList();
+
+                if (rows.Count == 0)
+                {
+                    var overBands = family
+                        .Where(b => b.Scenario.Equals("OverPattern", StringComparison.OrdinalIgnoreCase))
+                        .ToList();
+
+                    if (overBands.Count > 0)
+                    {
+                        var maxFrom = overBands.Max(b => b.PatternFromKWh);
+                        rows = overBands
+                            .Where(b => b.PatternFromKWh == maxFrom)
+                            .OrderBy(b => b.BandFromKWh)
+                            .ToList();
+                    }
+                }
+            }
+
+            if (rows.Count == 0)
+            {
+                // No table for this combination: bill at supply cost so the invoice is
+                // complete, and make the gap visible instead of silently dropping energy.
+                totalEnergyCost += monthKWh * supplyCost;
+                totalActualKWh += monthKWh;
+                result.Warnings.Add(
+                    $"برای {seg.Year:D4}/{seg.Month:D2} جدول تعرفه خانگی یافت نشد؛ نرخ تأمین برق اعمال شد.");
+                continue;
+            }
+
+            var monthCost = 0m;
+            var remaining = norm;
+            var firstOfGroup = true;
+            var groupLabel =
+                $"{seg.Year:D4}/{seg.Month:D2} — {(season == "Hot" ? "ماه گرم" : "ماه سرد")} — " +
+                $"{(overPattern ? "پرمصرف" : "در الگو")} (مصرف {norm:N0} / الگو {pattern:N0} kWh)";
+
+            foreach (var band in rows)
+            {
+                var size = band.BandToKWh > 0 ? band.BandToKWh - band.BandFromKWh : decimal.MaxValue;
+                var kwh = Math.Min(remaining, size);
+                if (kwh <= 0) continue;
+
+                var rate = band.Coefficient * supplyCost * band.TariffFactor;
+                var cost = kwh * rate;
+                monthCost += cost;
+
+                result.ResidentialBands.Add(new ResidentialBandDetail
+                {
+                    Season = season,
+                    Scenario = overPattern ? "OverPattern" : "WithinPattern",
+                    PersianYear = seg.Year,
+                    PersianMonth = seg.Month,
+                    PatternKWh = pattern,
+                    MonthlyKWh = norm,
+                    BandFromKWh = band.BandFromKWh,
+                    BandToKWh = band.BandToKWh,
+                    Coefficient = band.Coefficient,
+                    TariffFactor = band.TariffFactor,
+                    RatePerKWh = Math.Round(rate, 0),
+                    KWh = Math.Round(kwh * scale, 4),
+                    Cost = Math.Round(cost * scale, 0),
+                    ShowGroupHeader = firstOfGroup,
+                    GroupLabel = groupLabel
+                });
+
+                firstOfGroup = false;
+                remaining -= kwh;
+                if (remaining <= 0) break;
+            }
+
+            totalEnergyCost += monthCost * scale;
+            totalActualKWh += monthKWh;
+        }
+
+        // Round the total once, not each line: the official example (180 kWh → 373,819)
+        // is rounded at the energy subtotal, and rounding each band would add a ریال.
+        result.EnergyCost = Math.Round(totalEnergyCost, 0);
+        result.MonthlyFixedFeeTotal = Math.Round(fixedFeeTotal, 0);
+
+        // The lines are displayed as whole ریال, so their rounded sum can differ from the
+        // once-rounded subtotal by a few ریال. Absorb that difference in the last line: the
+        // invoice then adds up exactly while the total still matches the official bill.
+        if (result.ResidentialBands.Count > 0)
+        {
+            var displayedSum = result.ResidentialBands.Sum(b => b.Cost);
+            var diff = result.EnergyCost - displayedSum;
+            if (diff != 0) result.ResidentialBands[^1].Cost += diff;
+        }
+
+        var periodDays = Math.Max(1, (toPersian - fromPersian).Days);
+        result.MonthlyAverageKWh = totalActualKWh > 0
+            ? Math.Round(totalActualKWh * 30m / periodDays, 2)
+            : 0m;
+
+        result.IsOverPattern = anyOverPattern;
+        result.ResidentialSeason = seasonsSeen.Count == 0
+            ? null
+            : seasonsSeen.Count == 1 ? seasonsSeen.First() : "Mixed";
+        result.ConsumptionPatternKWh = lastPattern ?? typeConfig.ConsumptionPatternKWh;
+
+        // Keep the legacy Tier1..3 fields populated for the PDF and older clients.
+        var firstBands = result.ResidentialBands.Take(3).ToList();
+        if (firstBands.Count > 0)
+        {
+            result.Tier1KWh = firstBands[0].KWh; result.Tier1Rate = firstBands[0].RatePerKWh; result.Tier1Cost = firstBands[0].Cost;
+        }
+        if (firstBands.Count > 1)
+        {
+            result.Tier2KWh = firstBands[1].KWh; result.Tier2Rate = firstBands[1].RatePerKWh; result.Tier2Cost = firstBands[1].Cost;
+        }
+        if (firstBands.Count > 2)
+        {
+            result.Tier3KWh = firstBands[2].KWh; result.Tier3Rate = firstBands[2].RatePerKWh; result.Tier3Cost = firstBands[2].Cost;
+        }
+    }
+
+    /// <summary>
+    /// Applies عوارض (toll) and ارزش افزوده (VAT) in the order the utility uses:
+    /// toll is a percentage of the pre-tax subtotal, and VAT is a percentage of
+    /// (subtotal + toll). Kept as a pure helper so the official worked example can be
+    /// pinned by a test without constructing the whole billing pipeline.
+    /// </summary>
+    internal static void ApplyTollAndTax(BillingCalculationResult result, decimal tollPercent)
+    {
+        var tollBase = result.EnergyCost + result.MonthlyFixedFeeTotal + result.DemandCost
+                       + result.ReactivePenalty + result.PeakPenalty + result.Article16Cost
+                       - result.OffPeakDiscount;
+        if (tollBase < 0) tollBase = 0;
+
+        result.TollPercent = tollPercent;
+        result.TollAmount = Math.Round(tollBase * tollPercent / 100m, 0);
+        result.SubTotal = tollBase;
+        result.TaxAmount = Math.Round((result.SubTotal + result.TollAmount) * result.TaxPercent / 100m, 0);
+        result.GrandTotal = result.SubTotal + result.TollAmount + result.TaxAmount;
     }
 
     private static void ApplyTieredRates(BillingCalculationResult result, List<TieredRate> tieredRates)

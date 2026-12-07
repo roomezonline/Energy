@@ -3,6 +3,7 @@
 @page "/news"
 @layout HomeLayout
 @using System.Net.Http.Json
+@using EnergyMonitor.Domain.Security
 @using System.Net.Http.Headers
 @implements IDisposable
 @inject HttpClient Http
@@ -206,7 +207,7 @@ else
 
     protected override async Task OnInitializedAsync()
     {
-        _isAdmin = Nav.Uri.Contains("/manage") && Auth.IsInRole("Admin");
+        _isAdmin = Nav.Uri.Contains("/manage") && Auth.HasPermission(PermissionCodes.ContentManage);
         await LoadAll();
         if (_sliders.Count > 1)
             _slideTimer = new Timer(_ => { _currentSlide = (_currentSlide + 1) % _sliders.Count; InvokeAsync(StateHasChanged); }, null, 5000, 5000);

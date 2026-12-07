@@ -5,10 +5,11 @@ using EnergyMonitor.Domain.Enums;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using EnergyMonitor.Domain.Security;
 
 namespace EnergyMonitor.Controllers.V2;
 
-[Authorize(Roles = "SuperAdmin,RegionalAdmin,BillingOperator")]
+[Authorize(Policy = PermissionCodes.BillingView)]
 [ApiController]
 [Route("api/v2/tariffs")]
 public class TariffsController : ControllerBase
@@ -31,6 +32,8 @@ public class TariffsController : ControllerBase
         if (tariff is null) return NotFound();
         return Ok(tariff);
     }
+
+    [Authorize(Policy = PermissionCodes.BillingManage)]
 
     [HttpPost]
     public async Task<IActionResult> Create([FromBody] CreateTariffRequest dto, CancellationToken ct)
@@ -68,6 +71,8 @@ public class TariffsController : ControllerBase
         return CreatedAtAction(nameof(Get), new { id = tariff.Id }, tariff);
     }
 
+    [Authorize(Policy = PermissionCodes.BillingManage)]
+
     [HttpPut("{id:guid}")]
     public async Task<IActionResult> Update(Guid id, [FromBody] CreateTariffRequest dto, CancellationToken ct)
     {
@@ -104,6 +109,8 @@ public class TariffsController : ControllerBase
         await _db.SaveChangesAsync(ct);
         return Ok(tariff);
     }
+
+    [Authorize(Policy = PermissionCodes.BillingManage)]
 
     [HttpDelete("{id:guid}")]
     public async Task<IActionResult> Delete(Guid id, CancellationToken ct)

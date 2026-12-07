@@ -1,11 +1,12 @@
 @page "/limits"
 @using System.Net.Http.Json
+@using EnergyMonitor.Domain.Security
 @inject HttpClient Http
 @inject NavigationManager Nav
 @inject AuthService Auth
 @inject ToastService Toast
 
-@if (Auth.IsInRole("Admin"))
+@if (Auth.HasPermission(PermissionCodes.LimitView))
 {
 <div class="cns-container">
     <div class="cns-top">
@@ -19,7 +20,10 @@
         </div>
         <div class="cns-top-r">
             <button class="cns-btn cns-btn-help" @onclick="() => _showHelp = true" title="راهنما">❓</button>
-            <button class="cns-btn cns-btn-add" @onclick="OpenCreate">+ محدودیت جدید</button>
+            @if (Auth.HasPermission(PermissionCodes.LimitManage))
+            {
+                <button class="cns-btn cns-btn-add" @onclick="OpenCreate">+ محدودیت جدید</button>
+            }
         </div>
     </div>
 
@@ -93,8 +97,11 @@
                         </div>
                         <div class="cns-card-ftr">
                             <div class="cns-card-acts">
-                                <button class="cns-btn-sm cns-btn-edit" @onclick="() => OpenEdit(l)">ویرایش</button>
-                                <button class="cns-btn-sm cns-btn-del" @onclick="() => ConfirmDelete(l)">حذف</button>
+                                @if (Auth.HasPermission(PermissionCodes.LimitManage))
+                                {
+                                    <button class="cns-btn-sm cns-btn-edit" @onclick="() => OpenEdit(l)">ویرایش</button>
+                                    <button class="cns-btn-sm cns-btn-del" @onclick="() => ConfirmDelete(l)">حذف</button>
+                                }
                             </div>
                         </div>
                     </div>
@@ -229,7 +236,7 @@ else
 
     protected override async Task OnInitializedAsync()
     {
-        if (Auth.IsInRole("Admin"))
+        if (Auth.HasPermission(PermissionCodes.LimitView))
         {
             try
             {

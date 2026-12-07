@@ -1,13 +1,14 @@
 @page "/sliders/manage"
 @page "/sliders"
 @using System.Net.Http.Json
+@using EnergyMonitor.Domain.Security
 @inject HttpClient Http
 @inject IJSRuntime JS
 @inject NavigationManager Nav
 @inject AuthService Auth
 @inject ToastService Toast
 
-@if (Auth.IsInRole("Admin"))
+@if (Auth.HasPermission(PermissionCodes.ContentManage))
 {
 <div class="sld-container">
     <div class="sld-top">
@@ -172,7 +173,7 @@ else
 
     protected override async Task OnInitializedAsync()
     {
-        if (Auth.IsInRole("Admin")) await Load();
+        if (Auth.HasPermission(PermissionCodes.ContentManage)) await Load();
     }
 
     private async Task Load()

@@ -162,11 +162,11 @@ public class AlarmOwnershipTests
             provider.GetRequiredService<IServiceScopeFactory>(),
             NullLogger<AlarmService>.Instance);
 
-        // Device A publishes an over-voltage condition of its own.
+        // Device A publishes an over-voltage condition of its own (above the 260 V band).
         var data = HealthyData();
         data.DeviceId = A;
-        data.PhaseA!.Voltage = 260.0;
-        data.PhaseA.Power = 260.0;
+        data.PhaseA!.Voltage = 265.0;
+        data.PhaseA.Power = 265.0;
 
         await alarmService.ProcessAlarms(new DeviceConfig(), data, center, A, phaseCount: 3);
 
@@ -180,5 +180,52 @@ public class AlarmOwnershipTests
         var forA = Assert.Single(stored, a => a.DeviceId == A && a.Title == "ولتاژ بالا");
         Assert.Equal("فاز A", forA.Phase);
         Assert.False(forA.IsResolved);
+    }
+
+    /// <summary>
+    /// The NTC is the only ambient measurement the meter has, so an over-temperature publish
+    /// must open an alarm, while the firmware's "no sensor" sentinel (-127) must not.
+    /// </summary>
+    [Fact]
+    public async Task PublishPath_RaisesHighTemperature_ButIgnoresTheNoSensorSentinel()
+    {
+        const string device = "AYSAD-002";
+        var center = Guid.NewGuid();
+
+        var services = new ServiceCollection();
+        var dbName = "alarm-temperature-" + Guid.NewGuid();
+        var root = new InMemoryDatabaseRoot();
+        services.AddDbContext<AppDbContext>(o => o.UseInMemoryDatabase(dbName, root));
+        await using var provider = services.BuildServiceProvider();
+
+        var alarmService = new AlarmService(
+            provider.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<AlarmService>.Instance);
+
+        var hot = HealthyData();
+        hot.DeviceId = device;
+        hot.Temperature = 55.0;                       // default threshold is 40 °C
+        await alarmService.ProcessAlarms(new DeviceConfig(), hot, center, device, phaseCount: 3);
+
+        await using (var check = provider.CreateAsyncScope())
+        {
+            var stored = await check.ServiceProvider.GetRequiredService<AppDbContext>()
+                .AlarmLogs.AsNoTracking().ToListAsync();
+            var alarm = Assert.Single(stored, a => a.Title == "دمای بالا");
+            Assert.Equal("Critical", alarm.Severity);
+            Assert.False(alarm.IsResolved);
+        }
+
+        // A disconnected probe reports -127; that is not a heat wave, and it must also
+        // close the alarm the previous publish opened.
+        var missing = HealthyData();
+        missing.DeviceId = device;
+        missing.Temperature = -127.0;
+        await alarmService.ProcessAlarms(new DeviceConfig(), missing, center, device, phaseCount: 3);
+
+        await using var after = provider.CreateAsyncScope();
+        var logs = await after.ServiceProvider.GetRequiredService<AppDbContext>()
+            .AlarmLogs.AsNoTracking().ToListAsync();
+        Assert.DoesNotContain(logs, a => a.Title == "دمای بالا" && !a.IsResolved);
     }
 }

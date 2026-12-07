@@ -24,12 +24,25 @@ public class AlarmCleanupService : BackgroundService
 {
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly ILogger<AlarmCleanupService> _log;
+    private readonly IConfiguration? _config;
 
-    public AlarmCleanupService(IServiceScopeFactory scopeFactory, ILogger<AlarmCleanupService> log)
+    public AlarmCleanupService(IServiceScopeFactory scopeFactory, ILogger<AlarmCleanupService> log,
+        IConfiguration? config = null)
     {
         _scopeFactory = scopeFactory;
         _log = log;
+        _config = config;
     }
+
+    /// <summary>
+    /// Rows examined per sweep. A backlog is drained over several sweeps instead of loading
+    /// every open alarm at once: after a long outage a large fleet can leave thousands of open
+    /// alarms, and materialising all of them every 15 s would be a needless memory/GC spike on
+    /// a server that is already busy accepting the reconnects. Ordered oldest-first, so the
+    /// rows that have waited longest are always the ones decided first.
+    /// </summary>
+    private int BatchSize =>
+        Math.Clamp(_config?.GetValue("Monitoring:Cleanup:BatchSize", 500) ?? 500, 1, 5000);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -50,7 +63,9 @@ public class AlarmCleanupService : BackgroundService
 
             try
             {
-                await Task.Delay(15000, stoppingToken);
+                var seconds = Math.Clamp(
+                    _config?.GetValue("Monitoring:Cleanup:IntervalSeconds", 15) ?? 15, 5, 3600);
+                await Task.Delay(TimeSpan.FromSeconds(seconds), stoppingToken);
             }
             catch (OperationCanceledException)
             {
@@ -76,6 +91,10 @@ public class AlarmCleanupService : BackgroundService
                         // Liveness is owned by DeviceSilenceMonitor; this sweep's unknown-title
                         // default must never erase it.
                         && a.Title != DeviceSilencePolicy.AlarmTitle)
+            // Bounded batch, oldest first (see BatchSize). The filtered index
+            // IX_AlarmLogs_Open keeps this flat even when the table has years of resolved rows.
+            .OrderBy(a => a.OccurredAt)
+            .Take(BatchSize)
             .ToListAsync(ct);
 
         if (activeAlarms.Count == 0) return 0;
@@ -148,13 +167,36 @@ public class AlarmCleanupService : BackgroundService
 
         return alarm.Title switch
         {
-            "قطع فاز" => !connected,
-            "ولتاژ بالا" => v > cfg.OverVoltageThreshold,
-            "ولتاژ پایین" => v > 0 && v < cfg.UnderVoltageThreshold,
-            "جریان بالا" => i > cfg.OverCurrentThreshold,
-            "توان بالا" => p > cfg.HighPowerThreshold,
-            "ضریب توان پایین" => pf > 0 && pf < cfg.LowPFThreshold,
+            // A disabled rule is not "still triggered": the sweep closes the open alarm
+            // instead of keeping it alive with stale thresholds.
+            "قطع فاز" => cfg.AlarmPhaseLossEnabled && !connected,
+            "ولتاژ بالا" => cfg.AlarmOverVoltageEnabled && v > cfg.OverVoltageThreshold,
+            "ولتاژ پایین" => cfg.AlarmUnderVoltageEnabled && v > 0 && v < cfg.UnderVoltageThreshold,
+            "جریان بالا" => cfg.AlarmOverCurrentEnabled && i > cfg.OverCurrentThreshold,
+            "توان بالا" => cfg.AlarmHighPowerEnabled && p > cfg.HighPowerThreshold,
+            "ضریب توان پایین" => AlarmService.IsLowPowerFactor(pf, i, p, cfg),
+            // Centre-wide rules are judged from the same snapshot so a disabled rule is
+            // closed here too, not only on the next publish.
+            "عدم تعادل ولتاژ" => cfg.AlarmPhaseImbalanceEnabled && ImbalanceStillTriggered(snap, device, cfg),
+            "فرکانس نامعتبر" => cfg.AlarmFrequencyEnabled && snap.Frequency > 0
+                && (snap.Frequency < cfg.FreqMinThreshold || snap.Frequency > cfg.FreqMaxThreshold),
+            "دمای بالا" => cfg.AlarmTemperatureEnabled && snap.Temperature > 0
+                && snap.Temperature > cfg.TemperatureThreshold,
             _ => true
         };
+    }
+
+    /// <summary>
+    /// Voltage imbalance from the stored snapshot, using only phases this meter actually has
+    /// and reads. Fewer than two valid phases is not evidence of imbalance.
+    /// </summary>
+    private static bool ImbalanceStillTriggered(EnergySnapshot snap, DeviceInfo device, DeviceConfig cfg)
+    {
+        var voltages = new List<decimal>(3);
+        if (device.PhaseAConnected && snap.VoltageA > 0) voltages.Add(snap.VoltageA);
+        if (device.PhaseBConnected && snap.VoltageB > 0) voltages.Add(snap.VoltageB);
+        if (device.PhaseCConnected && snap.VoltageC > 0) voltages.Add(snap.VoltageC);
+
+        return voltages.Count >= 2 && voltages.Max() - voltages.Min() > cfg.PhaseImbalanceThreshold;
     }
 }

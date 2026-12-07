@@ -43,7 +43,17 @@ public:
 
     const EnergyData& getCache() const { return _cache; }
 
+    /// One-shot: true exactly once, right after a measurement window was finalised.
+    /// The main loop uses it to accumulate the window into the outage buffer while the
+    /// server is unreachable, so the peak of a connectivity blackout is not lost.
+    bool takeWindowCompleted() {
+        bool completed = _windowCompleted;
+        _windowCompleted = false;
+        return completed;
+    }
+
     PhaseA& getPhaseA() { return _phaseA; }
+    PhaseB& getPhaseB() { return _phaseB; }
     PhaseC& getPhaseC() { return _phaseC; }
     void beginPhaseC() { _phaseC.begin(); }
 
@@ -74,6 +84,7 @@ private:
     _WindowData _w[3];
     unsigned long _windowStart = 0;
     bool _windowActive = false;
+    bool _windowCompleted = false;
 
     PhaseData& _phaseRef(int idx) {
         return idx == 0 ? _cache.phaseA : idx == 1 ? _cache.phaseB : _cache.phaseC;
@@ -150,6 +161,7 @@ private:
         }
 
         _resetWindow();
+        _windowCompleted = true;
     }
 };
 

@@ -54,7 +54,8 @@ public static class DeviceSilencePolicy
         bool isProvisioned,
         TimeSpan? warningAfter = null,
         TimeSpan? criticalAfter = null,
-        TimeSpan? maxClockAhead = null)
+        TimeSpan? maxClockAhead = null,
+        DateTime? lastMeasurementUtc = null)
     {
         var warning = warningAfter ?? DefaultWarningAfter;
         var critical = criticalAfter ?? DefaultCriticalAfter;
@@ -77,25 +78,46 @@ public static class DeviceSilencePolicy
             return new SilenceAssessment(SilenceState.NeverReported, null, "دستگاه هرگز داده‌ای نفرستاده است");
 
         nowUtc = DateTime.SpecifyKind(nowUtc, DateTimeKind.Utc);
-        var last = DateTime.SpecifyKind(lastSeenUtc.Value, DateTimeKind.Utc);
-        var silence = nowUtc - last;
+        var lastContact = DateTime.SpecifyKind(lastSeenUtc.Value, DateTimeKind.Utc);
 
         // A device clock in the future would make every later, correct row look "old" and be
         // dropped by the monotonic ingestion gate. That is a silent data-loss mode, so it is
         // surfaced explicitly instead of being reported as "not silent" forever.
-        if (-silence > clockAhead)
+        var contactSilence = nowUtc - lastContact;
+        if (-contactSilence > clockAhead)
         {
             return new SilenceAssessment(
                 SilenceState.ClockAhead,
                 TimeSpan.Zero,
-                $"ساعت دستگاه {FormatSpan(-silence)} جلوتر از سرور است");
+                $"ساعت دستگاه {FormatSpan(-contactSilence)} جلوتر از سرور است");
         }
 
+        // Silence is measured from the last *measurement*, not the last publish. A meter whose
+        // sensors died keeps heartbeating (LastSeenAt fresh) while storing nothing; measuring
+        // from the heartbeat made that case invisible until the invoice was refused.
+        bool heartbeatOnly = lastMeasurementUtc is null;
+        var last = lastMeasurementUtc is { } measured
+            ? DateTime.SpecifyKind(measured, DateTimeKind.Utc)
+            : lastContact;
+        var silence = nowUtc - last;
+
+        if (silence < TimeSpan.Zero) silence = TimeSpan.Zero;
+
         if (silence >= critical)
-            return new SilenceAssessment(SilenceState.Critical, silence, $"هیچ داده‌ای در {FormatSpan(silence)} گذشته نرسیده است");
+        {
+            return new SilenceAssessment(SilenceState.Critical, silence,
+                heartbeatOnly
+                    ? $"دستگاه در ارتباط است اما هیچ اندازه‌گیری معتبری در {FormatSpan(silence)} گذشته نفرستاده است"
+                    : $"هیچ داده‌ای در {FormatSpan(silence)} گذشته نرسیده است");
+        }
 
         if (silence >= warning)
-            return new SilenceAssessment(SilenceState.Warning, silence, $"هیچ داده‌ای در {FormatSpan(silence)} گذشته نرسیده است");
+        {
+            return new SilenceAssessment(SilenceState.Warning, silence,
+                heartbeatOnly
+                    ? $"دستگاه در ارتباط است اما هیچ اندازه‌گیری معتبری در {FormatSpan(silence)} گذشته نفرستاده است"
+                    : $"هیچ داده‌ای در {FormatSpan(silence)} گذشته نرسیده است");
+        }
 
         return new SilenceAssessment(SilenceState.Ok, silence, "داده‌رسانی عادی است");
     }

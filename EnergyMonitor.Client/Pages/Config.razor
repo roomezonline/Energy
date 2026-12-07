@@ -1,12 +1,14 @@
 @page "/config"
 @using System.Net.Http.Json
+@using EnergyMonitor.Domain.Security
 @inject HttpClient Http
 @inject IJSRuntime JS
 @inject NavigationManager Nav
 @inject AuthService Auth
 @inject ToastService Toast
+@inject WorkspaceService Workspace
 
-@if (Auth.IsInRole("Admin"))
+@if (Auth.HasPermission(PermissionCodes.ConfigView))
 {
 <div class="cfg-container">
     <div class="cfg-top">
@@ -37,7 +39,7 @@
             <label class="cfg-picker-lbl">انتخاب دستگاه</label>
             <div class="cfg-picker-wr">
                 <span class="cfg-picker-icon">📡</span>
-                <select class="cfg-picker-sl" @bind="_selectedDeviceId" @bind:after="LoadConfig">
+                <select class="cfg-picker-sl" @bind="_selectedDeviceId" @bind:after="OnDevicePicked">
                     <option value="">-- انتخاب دستگاه --</option>
                     @foreach (var d in _devices)
                     {
@@ -93,6 +95,18 @@
                             <div class="cfg-fg"><label class="cfg-fl">حداکثر ولتاژ (V)</label><input @bind="_cfg.OverVoltageThreshold" type="number" inputmode="decimal" class="cfg-fi" step="0.5" /></div>
                             <div class="cfg-fg"><label class="cfg-fl">حداقل ولتاژ (V)</label><input @bind="_cfg.UnderVoltageThreshold" type="number" inputmode="decimal" class="cfg-fi" step="0.5" /></div>
                             <div class="cfg-fg"><label class="cfg-fl">عدم تعادل فاز (V)</label><input @bind="_cfg.PhaseImbalanceThreshold" type="number" inputmode="numeric" class="cfg-fi" step="1" /></div>
+                            <div class="cfg-fg cfg-fg-tgl">
+                                <label class="cfg-tgl"><input type="checkbox" @bind="_cfg.AlarmOverVoltageEnabled" /><span class="cfg-tgl-sl"></span><span class="cfg-tgl-lbl">هشدار ولتاژ بالا</span></label>
+                            </div>
+                            <div class="cfg-fg cfg-fg-tgl">
+                                <label class="cfg-tgl"><input type="checkbox" @bind="_cfg.AlarmUnderVoltageEnabled" /><span class="cfg-tgl-sl"></span><span class="cfg-tgl-lbl">هشدار ولتاژ پایین</span></label>
+                            </div>
+                            <div class="cfg-fg cfg-fg-tgl">
+                                <label class="cfg-tgl"><input type="checkbox" @bind="_cfg.AlarmPhaseImbalanceEnabled" /><span class="cfg-tgl-sl"></span><span class="cfg-tgl-lbl">هشدار عدم تعادل</span></label>
+                            </div>
+                            <div class="cfg-fg cfg-fg-tgl">
+                                <label class="cfg-tgl"><input type="checkbox" @bind="_cfg.AlarmPhaseLossEnabled" /><span class="cfg-tgl-sl"></span><span class="cfg-tgl-lbl">هشدار قطع فاز</span></label>
+                            </div>
                         </div>
                     </div>
                 </div>
@@ -106,6 +120,12 @@
                         <div class="cfg-row">
                             <div class="cfg-fg"><label class="cfg-fl">حداکثر جریان (A)</label><input @bind="_cfg.OverCurrentThreshold" type="number" inputmode="decimal" class="cfg-fi" step="0.5" /></div>
                             <div class="cfg-fg"><label class="cfg-fl">حداکثر توان هر فاز (W)</label><input @bind="_cfg.HighPowerThreshold" type="number" inputmode="numeric" class="cfg-fi" step="100" /></div>
+                            <div class="cfg-fg cfg-fg-tgl">
+                                <label class="cfg-tgl"><input type="checkbox" @bind="_cfg.AlarmOverCurrentEnabled" /><span class="cfg-tgl-sl"></span><span class="cfg-tgl-lbl">هشدار جریان بالا</span></label>
+                            </div>
+                            <div class="cfg-fg cfg-fg-tgl">
+                                <label class="cfg-tgl"><input type="checkbox" @bind="_cfg.AlarmHighPowerEnabled" /><span class="cfg-tgl-sl"></span><span class="cfg-tgl-lbl">هشدار توان بالا</span></label>
+                            </div>
                         </div>
                     </div>
                 </div>
@@ -120,6 +140,12 @@
                             <div class="cfg-fg"><label class="cfg-fl">حداقل PF</label><input @bind="_cfg.LowPFThreshold" type="number" inputmode="decimal" class="cfg-fi" step="0.01" max="0.99" /></div>
                             <div class="cfg-fg"><label class="cfg-fl">حداقل فرکانس (Hz)</label><input @bind="_cfg.FreqMinThreshold" type="number" inputmode="decimal" class="cfg-fi" step="0.1" /></div>
                             <div class="cfg-fg"><label class="cfg-fl">حداکثر فرکانس (Hz)</label><input @bind="_cfg.FreqMaxThreshold" type="number" inputmode="decimal" class="cfg-fi" step="0.1" /></div>
+                            <div class="cfg-fg cfg-fg-tgl">
+                                <label class="cfg-tgl"><input type="checkbox" @bind="_cfg.AlarmLowPfEnabled" /><span class="cfg-tgl-sl"></span><span class="cfg-tgl-lbl">هشدار ضریب توان</span></label>
+                            </div>
+                            <div class="cfg-fg cfg-fg-tgl">
+                                <label class="cfg-tgl"><input type="checkbox" @bind="_cfg.AlarmFrequencyEnabled" /><span class="cfg-tgl-sl"></span><span class="cfg-tgl-lbl">هشدار فرکانس</span></label>
+                            </div>
                         </div>
                     </div>
                 </div>
@@ -132,7 +158,14 @@
                     <div class="cfg-group-b">
                         <div class="cfg-row">
                             <div class="cfg-fg"><label class="cfg-fl">آستانه دمای بالا (°C)</label><input @bind="_cfg.TemperatureThreshold" type="number" inputmode="decimal" class="cfg-fi" step="0.5" /></div>
+                            <div class="cfg-fg"><label class="cfg-fl">آفست دمای NTC (°C)</label><input @bind="_cfg.TempOffsetC" type="number" inputmode="decimal" class="cfg-fi" step="0.1" min="-20" max="20" /></div>
                         </div>
+                        <div class="cfg-row">
+                            <div class="cfg-fg cfg-fg-tgl">
+                                <label class="cfg-tgl"><input type="checkbox" @bind="_cfg.AlarmTemperatureEnabled" /><span class="cfg-tgl-sl"></span><span class="cfg-tgl-lbl">هشدار دمای بالا</span></label>
+                            </div>
+                        </div>
+                        <div class="cfg-mb-tip">🌡️ آفست دمای NTC با هر ارسال به دستگاه فرستاده می‌شود و روی خوانش خام سنسور جمع می‌شود (بازهٔ مجاز −۲۰ تا +۲۰). صفحهٔ محلی دستگاه فقط مقدار اعمال‌شده را نشان می‌دهد.</div>
                     </div>
                 </div>
 
@@ -161,49 +194,55 @@
                 </div>
             </div>
 
-            <div class="cfg-save-bar">
-                <button class="cfg-btn cfg-btn-save" @onclick="SaveConfig" disabled="@_saving">
-                    @if (_saving)
-                    {
-                        <span class="cfg-btn-spinner"></span>
-                        <span>در حال ذخیره...</span>
-                    }
-                    else
-                    {
-                        <span>💾</span>
-                        <span>ذخیره تنظیمات</span>
-                    }
-                </button>
-            </div>
-
-            @* Danger zone — one-shot data reset *@
-            <div class="cfg-danger">
-                <div class="cfg-danger-b">
-                    <div class="cfg-danger-t">🔄 ریست داده مصرف</div>
-                    <div class="cfg-danger-d">تمام داده‌های مصرف، صورتحساب‌ها و پیک‌های این دستگاه پاک شده و دستگاه از صفر شروع به شمارش می‌کند. تنظیمات دست‌نخورده می‌ماند.</div>
+            @if (Auth.HasPermission(PermissionCodes.ConfigEdit))
+            {
+                <div class="cfg-save-bar">
+                    <button class="cfg-btn cfg-btn-save" @onclick="SaveConfig" disabled="@_saving">
+                        @if (_saving)
+                        {
+                            <span class="cfg-btn-spinner"></span>
+                            <span>در حال ذخیره...</span>
+                        }
+                        else
+                        {
+                            <span>💾</span>
+                            <span>ذخیره تنظیمات</span>
+                        }
+                    </button>
                 </div>
-                <button class="cfg-btn cfg-btn-reset" @onclick="AskReset" disabled="@_resetting">
-                    @if (_resetting)
-                    {
-                        <span class="cfg-btn-spinner"></span>
-                        <span>در حال ارسال...</span>
-                    }
-                    else
-                    {
-                        <span>ریست دیتا</span>
-                    }
-                </button>
-            </div>
+
+                @* Danger zone — one-shot data reset *@
+                <div class="cfg-danger">
+                    <div class="cfg-danger-b">
+                        <div class="cfg-danger-t">🔄 ریست داده مصرف</div>
+                        <div class="cfg-danger-d">تمام داده‌های مصرف، صورتحساب‌ها و پیک‌های این دستگاه پاک شده و دستگاه از صفر شروع به شمارش می‌کند. تنظیمات دست‌نخورده می‌ماند.</div>
+                    </div>
+                    <button class="cfg-btn cfg-btn-reset" @onclick="AskReset" disabled="@_resetting">
+                        @if (_resetting)
+                        {
+                            <span class="cfg-btn-spinner"></span>
+                            <span>در حال ارسال...</span>
+                        }
+                        else
+                        {
+                            <span>ریست دیتا</span>
+                        }
+                    </button>
+                </div>
+            }
         }
         else if (!string.IsNullOrEmpty(_selectedDeviceId) && _cfg == null && !_loading)
         {
             <div class="cfg-empty">
                 <div class="cfg-empty-icon">⚙️</div>
                 <div class="cfg-empty-t">تنظیماتی یافت نشد</div>
-                <div class="cfg-empty-d">برای این دستگاه هنوز تنظیماتی ثبت نشده است. یکبار روی ذخیره کلیک کنید تا تنظیمات پیش‌فرض ایجاد شود.</div>
-                <button class="cfg-btn cfg-btn-save" @onclick="SaveConfig">
-                    <span>💾</span><span>ایجاد تنظیمات پیش‌فرض</span>
-                </button>
+                <div class="cfg-empty-d">برای این دستگاه هنوز تنظیماتی ثبت نشده است.</div>
+                @if (Auth.HasPermission(PermissionCodes.ConfigEdit))
+                {
+                    <button class="cfg-btn cfg-btn-save" @onclick="SaveConfig">
+                        <span>💾</span><span>ایجاد تنظیمات پیش‌فرض</span>
+                    </button>
+                }
             </div>
         }
     }
@@ -225,6 +264,7 @@
                 <div class="cfg-mb-step"><span class="cfg-step-n">۲</span><span>پارامترهای هر گروه را تنظیم کنید (ولتاژ، جریان، فرکانس و ...).</span></div>
                 <div class="cfg-mb-step"><span class="cfg-step-n">۳</span><span>روی «ذخیره تنظیمات» کلیک کنید تا مقادیر به روز شود.</span></div>
                 <div class="cfg-mb-tip">💡 تنظیمات بلافاصله پس از ذخیره به دستگاه ارسال می‌شود.</div>
+                <div class="cfg-mb-tip">🔔 همهٔ تنظیمات (آستانه‌ها، کالیبراسیون و کلیدهای هشدار) فقط از همین صفحه کنترل می‌شوند؛ صفحهٔ محلی دستگاه کاملاً فقط‌خواندنی است.</div>
             </div>
             <div class="cfg-mf">
                 <button class="cfg-btn cfg-btn-help" @onclick="() => _showHelp = false">متوجه شدم</button>
@@ -280,18 +320,59 @@ else
     private CfgModel? _cfg;
     private bool _loading, _saving, _showHelp, _resetting;
     private RawDevice? _resetTarget;
+    private bool _initialized;
+
+    /// <summary>Deep link from the workspace bar / a device card.</summary>
+    [Microsoft.AspNetCore.Components.SupplyParameterFromQuery(Name = "device")]
+    public string? QueryDevice { get; set; }
 
     private RawDevice? _selectedDevice => _devices.FirstOrDefault(d => d.DeviceId == _selectedDeviceId);
 
     protected override async Task OnInitializedAsync()
     {
-        if (!Auth.IsInRole("Admin")) return;
+        if (!Auth.HasPermission(PermissionCodes.ConfigView)) return;
         try
         {
             _devices = await Http.GetFromJsonAsync<List<RawDevice>>("api/v2/devices") ?? new();
-            if (_devices.Count > 0) { _selectedDeviceId = _devices[0].DeviceId; await LoadConfig(); }
+
+            var wanted = QueryDevice;
+            if (string.IsNullOrWhiteSpace(wanted))
+            {
+                try { wanted = await JS.InvokeAsync<string?>("localStorage.getItem", WorkspaceService.DeviceStorageKey); }
+                catch { }
+            }
+
+            if (!string.IsNullOrWhiteSpace(wanted) && _devices.Any(d => d.DeviceId == wanted))
+                _selectedDeviceId = wanted!;
+            else if (_devices.Count > 0)
+                _selectedDeviceId = _devices[0].DeviceId;
+
+            if (!string.IsNullOrEmpty(_selectedDeviceId))
+            {
+                await Workspace.SyncSelectionAsync(_selectedDevice?.CenterId, _selectedDeviceId);
+                await LoadConfig();
+            }
+            _initialized = true;
         }
         catch { Toast.ShowError("خطا در دریافت اطلاعات"); }
+    }
+
+    protected override async Task OnParametersSetAsync()
+    {
+        // The context bar switched device while this page is open: follow it.
+        if (!_initialized || string.IsNullOrWhiteSpace(QueryDevice)) return;
+        if (string.Equals(QueryDevice, _selectedDeviceId, StringComparison.OrdinalIgnoreCase)) return;
+        if (_devices.All(d => d.DeviceId != QueryDevice)) return;
+
+        _selectedDeviceId = QueryDevice!;
+        await Workspace.SyncSelectionAsync(_selectedDevice?.CenterId, _selectedDeviceId);
+        await LoadConfig();
+    }
+
+    private async Task OnDevicePicked()
+    {
+        await Workspace.SyncSelectionAsync(_selectedDevice?.CenterId, _selectedDeviceId);
+        await LoadConfig();
     }
 
     private async Task LoadConfig()
@@ -342,8 +423,8 @@ else
 
     public class CfgModel
     {
-        public double OverVoltageThreshold { get; set; } = 253;
-        public double UnderVoltageThreshold { get; set; } = 207;
+        public double OverVoltageThreshold { get; set; } = 260;
+        public double UnderVoltageThreshold { get; set; } = 195;
         public double OverCurrentThreshold { get; set; } = 20;
         public double PhaseImbalanceThreshold { get; set; } = 15;
         public double LowPFThreshold { get; set; } = 0.8;
@@ -351,9 +432,23 @@ else
         public double FreqMaxThreshold { get; set; } = 50.5;
         public double HighPowerThreshold { get; set; } = 5000;
         public double TemperatureThreshold { get; set; } = 40;
+        /// <summary>Server-owned NTC trim (°C), pushed to the device on every publish.</summary>
+        public double TempOffsetC { get; set; } = 0;
         public int PublishIntervalMs { get; set; } = 15000;
         public bool IsSavingEnabled { get; set; } = true;
         public bool AlarmSoundEnabled { get; set; } = true;
+
+        // Server-owned per-alarm switches.
+        public bool AlarmOverVoltageEnabled { get; set; } = true;
+        public bool AlarmUnderVoltageEnabled { get; set; } = true;
+        public bool AlarmOverCurrentEnabled { get; set; } = true;
+        public bool AlarmPhaseImbalanceEnabled { get; set; } = true;
+        public bool AlarmLowPfEnabled { get; set; } = true;
+        public bool AlarmFrequencyEnabled { get; set; } = true;
+        public bool AlarmHighPowerEnabled { get; set; } = true;
+        public bool AlarmTemperatureEnabled { get; set; } = true;
+        public bool AlarmPhaseLossEnabled { get; set; } = true;
+        public int AlarmRevision { get; set; } = 1;
     }
 
     public class RawDevice
@@ -362,6 +457,7 @@ else
         public string DeviceId { get; set; } = "";
         public string DisplayName { get; set; } = "";
         public string? MacAddress { get; set; }
+        public Guid CenterId { get; set; }
         public string? Location { get; set; }
         public bool IsActive { get; set; }
         public DateTime? LastSeenAt { get; set; }
@@ -443,6 +539,7 @@ else
 .cfg-group-b{padding:14px 16px 16px}
 .cfg-row{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:12px}
 .cfg-fg{min-width:0}
+.cfg-fg-tgl{align-self:end;padding-bottom:10px}
 .cfg-fl{display:block;font-size:11px;font-weight:600;color:var(--text-secondary);margin-bottom:4px}
 .cfg-fi{width:100%;padding:9px 12px;border:1px solid var(--border);border-radius:9px;background:var(--bg-card);color:var(--text);font-size:13px;direction:ltr;text-align:right;outline:none;transition:border-color .2s,box-shadow .2s;font-family:var(--font)}
 .cfg-fi:focus{border-color:var(--blue);box-shadow:0 0 0 3px var(--blue-glow)}

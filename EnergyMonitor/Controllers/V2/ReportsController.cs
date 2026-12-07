@@ -1,5 +1,6 @@
 using EnergyMonitor.Application.Energy;
 using EnergyMonitor.Data;
+using EnergyMonitor.Domain.Security;
 using EnergyMonitor.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -8,7 +9,7 @@ using System.Globalization;
 
 namespace EnergyMonitor.Controllers.V2;
 
-[Authorize]
+[Authorize(Policy = PermissionCodes.ReportView)]
 [ApiController]
 [Route("api/v2/reports")]
 public class ReportsController : ControllerBase
@@ -25,18 +26,20 @@ public class ReportsController : ControllerBase
     private readonly AppDbContext _db;
     private readonly ILogger<ReportsController> _log;
     private readonly ICurrentUserService _currentUser;
+    private readonly ICenterAccess _access;
 
-    public ReportsController(AppDbContext db, ILogger<ReportsController> log, ICurrentUserService currentUser)
+    public ReportsController(AppDbContext db, ILogger<ReportsController> log, ICurrentUserService currentUser, ICenterAccess access)
     {
         _db = db;
         _log = log;
         _currentUser = currentUser;
+        _access = access;
     }
 
     [HttpGet("{centerId}/daily")]
     public async Task<IActionResult> GetDaily(Guid centerId, [FromQuery] string? from, [FromQuery] string? to, [FromQuery] string? deviceId)
     {
-        if (!_currentUser.CanAccessCenter(centerId)) return Forbid();
+        if (!await _access.CanAccessCenterAsync(centerId)) return Forbid();
         var center = await _db.Centers.FindAsync(centerId);
         if (center is null) return NotFound();
 
@@ -61,7 +64,7 @@ public class ReportsController : ControllerBase
     [HttpGet("{centerId}/monthly")]
     public async Task<IActionResult> GetMonthly(Guid centerId, [FromQuery] int year, [FromQuery] int? compareTo, [FromQuery] string? deviceId)
     {
-        if (!_currentUser.CanAccessCenter(centerId)) return Forbid();
+        if (!await _access.CanAccessCenterAsync(centerId)) return Forbid();
         var center = await _db.Centers.FindAsync(centerId);
         if (center is null) return NotFound();
 
@@ -100,7 +103,7 @@ public class ReportsController : ControllerBase
     [HttpGet("{centerId}/peak")]
     public async Task<IActionResult> GetPeak(Guid centerId, [FromQuery] string? from, [FromQuery] string? to, [FromQuery] string? deviceId)
     {
-        if (!_currentUser.CanAccessCenter(centerId)) return Forbid();
+        if (!await _access.CanAccessCenterAsync(centerId)) return Forbid();
         var center = await _db.Centers.FindAsync(centerId);
         if (center is null) return NotFound();
 
@@ -133,7 +136,7 @@ public class ReportsController : ControllerBase
         [FromQuery] string from2, [FromQuery] string to2,
         [FromQuery] string? deviceId)
     {
-        if (!_currentUser.CanAccessCenter(centerId)) return Forbid();
+        if (!await _access.CanAccessCenterAsync(centerId)) return Forbid();
         var center = await _db.Centers.FindAsync(centerId);
         if (center is null) return NotFound();
 
@@ -163,7 +166,7 @@ public class ReportsController : ControllerBase
     [HttpGet("{centerId}/export")]
     public async Task<IActionResult> ExportCsv(Guid centerId, [FromQuery] string? from, [FromQuery] string? to, [FromQuery] string? deviceId)
     {
-        if (!_currentUser.CanAccessCenter(centerId)) return Forbid();
+        if (!await _access.CanAccessCenterAsync(centerId)) return Forbid();
         var center = await _db.Centers.FindAsync(centerId);
         if (center is null) return NotFound();
 

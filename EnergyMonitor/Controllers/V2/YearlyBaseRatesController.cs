@@ -4,10 +4,11 @@ using EnergyMonitor.Domain.Entities;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using EnergyMonitor.Domain.Security;
 
 namespace EnergyMonitor.Controllers.V2;
 
-[Authorize(Roles = "SuperAdmin,RegionalAdmin,BillingOperator")]
+[Authorize(Policy = PermissionCodes.BillingView)]
 [ApiController]
 [Route("api/v2/yearly-base-rates")]
 public class YearlyBaseRatesController : ControllerBase
@@ -31,6 +32,8 @@ public class YearlyBaseRatesController : ControllerBase
         return Ok(item);
     }
 
+    [Authorize(Policy = PermissionCodes.BillingManage)]
+
     [HttpPost]
     public async Task<IActionResult> Create([FromBody] YearlyBaseRateRequest dto, CancellationToken ct)
     {
@@ -50,6 +53,8 @@ public class YearlyBaseRatesController : ControllerBase
         return CreatedAtAction(nameof(Get), new { year = entity.Year }, entity);
     }
 
+    [Authorize(Policy = PermissionCodes.BillingManage)]
+
     [HttpPut("{year:int}")]
     public async Task<IActionResult> Update(int year, [FromBody] YearlyBaseRateRequest dto, CancellationToken ct)
     {
@@ -63,6 +68,8 @@ public class YearlyBaseRatesController : ControllerBase
         await _db.SaveChangesAsync(ct);
         return Ok(entity);
     }
+
+    [Authorize(Policy = PermissionCodes.BillingManage)]
 
     [HttpDelete("{year:int}")]
     public async Task<IActionResult> Delete(int year, CancellationToken ct)

@@ -67,22 +67,46 @@ public sealed class DeviceSilenceMonitor : BackgroundService
 
         var now = DateTime.UtcNow;
 
+        // Only rows that can change state are read.
+        //
+        // This used to load every device on every sweep. That is fine for 50 meters and a
+        // 50 000-row materialisation every minute for a fleet - on the same server that is
+        // trying to accept their publishes. A device matters here only if
+        //   * it already has an open silence alarm (it may need resolving), or
+        //   * its silence already crosses the warning threshold (it may need raising), or
+        //   * it has never reported / its clock is ahead (both are alarmed states).
+        // Everything else is, by definition, reporting normally: the decision function would
+        // return Ok for it, so loading it cannot change anything.
+        var warningCutoff = now - WarningAfter;
+        var clockAheadCutoff = now + DeviceSilencePolicy.DefaultMaxClockAhead;
+
+        var openAlarms = await db.AlarmLogs
+            .Where(a => !a.IsResolved && a.Title == DeviceSilencePolicy.AlarmTitle && a.DeviceId != null)
+            .ToListAsync(ct);
+
         var devices = await db.Devices.AsNoTracking()
+            .Where(d =>
+                db.AlarmLogs.Any(a => !a.IsResolved
+                                      && a.Title == DeviceSilencePolicy.AlarmTitle
+                                      && a.DeviceId == d.DeviceId)
+                || (d.IsActive && d.ApiKeyHash != null
+                    && (d.LastSeenAt == null
+                        || d.LastSeenAt > clockAheadCutoff
+                        // Same rule as DeviceSilencePolicy: silence is measured from the last
+                        // measurement, falling back to the last contact for heartbeat-only meters.
+                        || (d.LastMeasurementAt ?? d.LastSeenAt) < warningCutoff)))
             .Select(d => new
             {
                 d.DeviceId,
                 d.CenterId,
                 d.IsActive,
                 d.LastSeenAt,
+                d.LastMeasurementAt,
                 Provisioned = d.ApiKeyHash != null
             })
             .ToListAsync(ct);
 
         if (devices.Count == 0) return;
-
-        var openAlarms = await db.AlarmLogs
-            .Where(a => !a.IsResolved && a.Title == DeviceSilencePolicy.AlarmTitle && a.DeviceId != null)
-            .ToListAsync(ct);
 
         var openByDevice = openAlarms
             .GroupBy(a => a.DeviceId!, StringComparer.Ordinal)
@@ -94,7 +118,7 @@ public sealed class DeviceSilenceMonitor : BackgroundService
         {
             var assessment = DeviceSilencePolicy.Assess(
                 now, device.LastSeenAt, device.IsActive, device.Provisioned,
-                WarningAfter, CriticalAfter);
+                WarningAfter, CriticalAfter, lastMeasurementUtc: device.LastMeasurementAt);
 
             openByDevice.TryGetValue(device.DeviceId, out var open);
 
@@ -125,7 +149,7 @@ public sealed class DeviceSilenceMonitor : BackgroundService
                     Title = DeviceSilencePolicy.AlarmTitle,
                     Message = message,
                     Value = value,
-                    OccurredAt = device.LastSeenAt ?? now
+                    OccurredAt = device.LastMeasurementAt ?? device.LastSeenAt ?? now
                 };
                 db.AlarmLogs.Add(added);
 

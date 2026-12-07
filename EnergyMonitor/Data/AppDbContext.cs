@@ -13,7 +13,12 @@ public class AppDbContext : DbContext
     public DbSet<EnergySnapshot> EnergySnapshots => Set<EnergySnapshot>();
     public DbSet<DeviceConfig> DeviceConfigs => Set<DeviceConfig>();
     public DbSet<DeviceInfo> Devices => Set<DeviceInfo>();
+    public DbSet<FirmwareRelease> FirmwareReleases => Set<FirmwareRelease>();
+    public DbSet<FirmwareUpdateJob> FirmwareUpdateJobs => Set<FirmwareUpdateJob>();
+    public DbSet<BoardType> BoardTypes => Set<BoardType>();
+    public DbSet<DeviceEnrollmentRequest> DeviceEnrollmentRequests => Set<DeviceEnrollmentRequest>();
     public DbSet<EnergyConsumption> EnergyConsumptions => Set<EnergyConsumption>();
+    public DbSet<EnergyBackfillEpisode> EnergyBackfillEpisodes => Set<EnergyBackfillEpisode>();
     public DbSet<EnergyChainAnchor> EnergyChainAnchors => Set<EnergyChainAnchor>();
     public DbSet<EnergySnapshotRetentionRoot> EnergySnapshotRetentionRoots => Set<EnergySnapshotRetentionRoot>();
     public DbSet<EnergyLimit> EnergyLimits => Set<EnergyLimit>();
@@ -35,10 +40,17 @@ public class AppDbContext : DbContext
     public DbSet<YearlyBaseRate> YearlyBaseRates => Set<YearlyBaseRate>();
     public DbSet<ConsumerTypeYearlyConfig> ConsumerTypeYearlyConfigs => Set<ConsumerTypeYearlyConfig>();
     public DbSet<ConsumerTypeTieredRate> ConsumerTypeTieredRates => Set<ConsumerTypeTieredRate>();
+    public DbSet<ResidentialTariffBand> ResidentialTariffBands => Set<ResidentialTariffBand>();
     public DbSet<TariffOverride> TariffOverrides => Set<TariffOverride>();
 
     protected override void OnModelCreating(ModelBuilder model)
     {
+        // One schema for every table. Historically the SQL login's default schema was not
+        // dbo, so unqualified names landed in a second schema and name resolution depended
+        // on the login. Pinning dbo here makes the model (and EnsureCreated on a fresh
+        // database) independent of the login's default schema.
+        model.HasDefaultSchema("dbo");
+
         model.Entity<Region>(e =>
         {
             e.HasKey(x => x.Id);
@@ -91,10 +103,24 @@ public class AppDbContext : DbContext
         {
             e.HasKey(x => x.Id);
             e.Property(x => x.Id).ValueGeneratedOnAdd();
-            // Query index (non-unique: legacy production data contains duplicates that
-            // cannot be removed automatically). Program.cs creates the same index on
-            // existing databases.
-            e.HasIndex(x => new { x.DeviceId, x.Timestamp });
+            // One row per (device, interval). Legacy retries left duplicates in old
+            // databases; Program.cs deletes them once and then enforces this index, so the
+            // dashboard, reports and the invoice can never total the same interval twice.
+            e.HasIndex(x => new { x.DeviceId, x.Timestamp }).IsUnique();
+        });
+        model.Entity<EnergyBackfillEpisode>(e =>
+        {
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Id).ValueGeneratedOnAdd();
+            e.Property(x => x.DeviceId).HasMaxLength(100).IsRequired();
+            e.Property(x => x.Source).HasMaxLength(16).IsRequired();
+            e.Property(x => x.KWhA).HasPrecision(18, 4);
+            e.Property(x => x.KWhB).HasPrecision(18, 4);
+            e.Property(x => x.KWhC).HasPrecision(18, 4);
+            // One recovered gap is one row; the pair (device, gap end) is unique because
+            // ingestion only ever accepts a strictly newer timestamp for a device.
+            e.HasIndex(x => new { x.DeviceId, x.ToUtc }).IsUnique();
+            e.HasIndex(x => x.DetectedAtUtc);
         });
         model.Entity<EnergyChainAnchor>(e =>
         {
@@ -143,8 +169,68 @@ public class AppDbContext : DbContext
         {
             e.HasKey(x => x.Id);
             e.HasIndex(x => x.DeviceId).IsUnique();
+            e.Property(x => x.HardwareTag).HasMaxLength(32);
+
+            // Calibration factors must not be truncated: decimal(18,2) would turn 1.0157
+            // into 1.02 and every stored value would drift. Four decimals is the same
+            // precision the firmware prints and the device stores.
+            static void Factor(Microsoft.EntityFrameworkCore.Metadata.Builders.PropertyBuilder<decimal> p)
+                => p.HasColumnType("decimal(9,4)");
+
+            Factor(e.Property(x => x.CalVA)); Factor(e.Property(x => x.CalIA));
+            Factor(e.Property(x => x.CalPA)); Factor(e.Property(x => x.CalPfA));
+            Factor(e.Property(x => x.CalEA)); Factor(e.Property(x => x.CalOA));
+            Factor(e.Property(x => x.CalVB)); Factor(e.Property(x => x.CalIB));
+            Factor(e.Property(x => x.CalPB)); Factor(e.Property(x => x.CalPfB));
+            Factor(e.Property(x => x.CalEB)); Factor(e.Property(x => x.CalOB));
+            Factor(e.Property(x => x.CalVC)); Factor(e.Property(x => x.CalIC));
+            Factor(e.Property(x => x.CalPC)); Factor(e.Property(x => x.CalPfC));
+            Factor(e.Property(x => x.CalEC)); Factor(e.Property(x => x.CalOC));
+
             e.HasOne<Center>().WithMany().HasForeignKey(x => x.CenterId);
             e.HasOne(x => x.DeviceGroup).WithMany(x => x.Devices).HasForeignKey(x => x.DeviceGroupId);
+            e.HasOne<BoardType>().WithMany().HasForeignKey(x => x.BoardTypeId);
+        });
+        model.Entity<DeviceEnrollmentRequest>(e =>
+        {
+            e.HasKey(x => x.Id);
+            e.HasIndex(x => x.DeviceId).IsUnique();
+        });
+        model.Entity<BoardType>(e =>
+        {
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Code).HasMaxLength(60).IsRequired();
+            e.Property(x => x.Name).HasMaxLength(120).IsRequired();
+            e.Property(x => x.HardwareTag).HasMaxLength(32).IsRequired();
+            e.Property(x => x.VersionFile).HasMaxLength(64).IsRequired();
+            e.Property(x => x.StableBin).HasMaxLength(128).IsRequired();
+            e.Property(x => x.Notes).HasMaxLength(500);
+            e.Property(x => x.CreatedBy).HasMaxLength(256);
+            e.HasIndex(x => x.Code).IsUnique();
+            e.HasIndex(x => x.HardwareTag).IsUnique();
+        });
+        model.Entity<FirmwareRelease>(e =>
+        {
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Model).HasMaxLength(60);
+            e.Property(x => x.Version).HasMaxLength(32);
+            e.Property(x => x.FileName).HasMaxLength(200);
+            e.Property(x => x.FilePath).HasMaxLength(400);
+            e.Property(x => x.Sha256).HasMaxLength(64);
+            e.HasIndex(x => new { x.Model, x.Version }).IsUnique();
+            e.HasOne<BoardType>().WithMany().HasForeignKey(x => x.BoardTypeId);
+        });
+        model.Entity<FirmwareUpdateJob>(e =>
+        {
+            e.HasKey(x => x.Id);
+            e.Property(x => x.DeviceId).HasMaxLength(100);
+            e.Property(x => x.FromVersion).HasMaxLength(32);
+            e.Property(x => x.TargetVersion).HasMaxLength(32);
+            e.Property(x => x.Status).HasConversion<string>().HasMaxLength(20);
+            e.Property(x => x.Error).HasMaxLength(500);
+            e.Property(x => x.Message).HasMaxLength(200);
+            e.HasIndex(x => new { x.DeviceId, x.Status });
+            e.HasIndex(x => x.CreatedAt);
         });
         model.Entity<EnergyLimit>(e =>
         {
@@ -174,8 +260,12 @@ public class AppDbContext : DbContext
         model.Entity<UserCenter>(e =>
         {
             e.HasKey(x => new { x.UserId, x.CenterId });
-            e.HasOne(x => x.User).WithMany(x => x.UserCenters).HasForeignKey(x => x.UserId);
-            e.HasOne(x => x.Center).WithMany(x => x.UserCenters).HasForeignKey(x => x.CenterId);
+            // This legacy context has its own User/Center types. The Domain User now links to
+            // the role graph (Role -> RolePermission), which this context does not map, so
+            // leaving the navigations in would drag those tables into the model and break it.
+            // Only the two keys are ever read here.
+            e.Ignore(x => x.User);
+            e.Ignore(x => x.Center);
         });
 
         // New entity configurations (minimal — keep in sync with Infrastructure configs)
@@ -208,6 +298,26 @@ public class AppDbContext : DbContext
         {
             e.HasKey(x => x.Id);
             e.HasIndex(x => new { x.ConsumerTypeYearlyConfigId, x.SortOrder });
+        });
+        model.Entity<ResidentialTariffBand>(e =>
+        {
+            // Pin the schema: the login's default schema is not dbo on production, and the
+            // schema-upgrade seed creates dbo.ResidentialTariffBands. Without this an
+            // unqualified table name could resolve to a second, empty table.
+            e.ToTable("ResidentialTariffBands", "dbo");
+            e.HasKey(x => x.Id);
+            e.Property(x => x.RegionCode).HasMaxLength(10).IsRequired();
+            e.Property(x => x.Season).HasMaxLength(10).IsRequired();
+            e.Property(x => x.Scenario).HasMaxLength(20).IsRequired();
+            e.Property(x => x.PatternFromKWh).HasColumnType("decimal(10,2)");
+            e.Property(x => x.PatternToKWh).HasColumnType("decimal(10,2)");
+            e.Property(x => x.BandFromKWh).HasColumnType("decimal(10,2)");
+            e.Property(x => x.BandToKWh).HasColumnType("decimal(10,2)");
+            e.Property(x => x.Coefficient).HasColumnType("decimal(10,4)");
+            e.Property(x => x.TariffFactor).HasColumnType("decimal(10,4)");
+            e.Property(x => x.SourceDocument).HasMaxLength(500);
+            e.Property(x => x.Description).HasMaxLength(1000);
+            e.HasIndex(x => new { x.Year, x.RegionCode, x.Season, x.Scenario, x.SortOrder });
         });
         model.Entity<TariffOverride>(e =>
         {

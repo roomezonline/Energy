@@ -20,9 +20,9 @@ public class ReportsController : ControllerBase
 {
     private readonly V2.ReportsController _inner;
 
-    public ReportsController(AppDbContext db, ILogger<V2.ReportsController> log, ICurrentUserService currentUser)
+    public ReportsController(AppDbContext db, ILogger<V2.ReportsController> log, ICurrentUserService currentUser, ICenterAccess access)
     {
-        _inner = new V2.ReportsController(db, log, currentUser);
+        _inner = new V2.ReportsController(db, log, currentUser, access);
     }
 
     [HttpGet("{centerId}/daily")]

@@ -1,5 +1,6 @@
 using System.ComponentModel.DataAnnotations;
 using EnergyMonitor.Data;
+using EnergyMonitor.Domain.Security;
 using EnergyMonitor.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -7,17 +8,19 @@ using Microsoft.EntityFrameworkCore;
 
 namespace EnergyMonitor.Controllers.V2;
 
-[Authorize(Roles = "SuperAdmin,RegionalAdmin,Admin")]
+[Authorize(Policy = PermissionCodes.DeviceView)]
 [ApiController]
 [Route("api/v2/device-groups")]
 public class DeviceGroupsController : ControllerBase
 {
     private readonly AppDbContext _db;
     private readonly ICurrentUserService _currentUser;
-    public DeviceGroupsController(AppDbContext db, ICurrentUserService currentUser)
+    private readonly ICenterAccess _access;
+    public DeviceGroupsController(AppDbContext db, ICurrentUserService currentUser, ICenterAccess access)
     {
         _db = db;
         _currentUser = currentUser;
+        _access = access;
     }
 
     [HttpGet]
@@ -26,8 +29,14 @@ public class DeviceGroupsController : ControllerBase
         var query = _db.DeviceGroups.AsNoTracking();
         if (centerId.HasValue)
         {
-            if (!_currentUser.CanAccessCenter(centerId.Value)) return Forbid();
+            if (!await _access.CanAccessCenterAsync(centerId.Value, ct)) return Forbid();
             query = query.Where(x => x.CenterId == centerId.Value);
+        }
+        else
+        {
+            var allowed = await _access.AllowedCenterIdsAsync(ct);
+            if (allowed is not null)
+                query = query.Where(x => allowed.Contains(x.CenterId));
         }
         var list = await query.OrderBy(x => x.Name).ToListAsync(ct);
         return Ok(list);
@@ -38,13 +47,15 @@ public class DeviceGroupsController : ControllerBase
     {
         var entity = await _db.DeviceGroups.FindAsync(new object[] { id }, ct);
         if (entity is null) return NotFound();
+        if (!await _access.CanAccessCenterAsync(entity.CenterId, ct)) return Forbid();
         return Ok(entity);
     }
 
+    [Authorize(Policy = PermissionCodes.GroupManage)]
     [HttpPost]
     public async Task<IActionResult> Create([FromBody] DeviceGroupDto dto, CancellationToken ct)
     {
-        if (!_currentUser.CanAccessCenter(dto.CenterId)) return Forbid();
+        if (!await _access.CanAccessCenterAsync(dto.CenterId, ct)) return Forbid();
         if (!await _db.Centers.AnyAsync(x => x.Id == dto.CenterId, ct))
             return BadRequest(new { error = "مرکز مورد نظر یافت نشد" });
 
@@ -59,13 +70,14 @@ public class DeviceGroupsController : ControllerBase
         return CreatedAtAction(nameof(Get), new { id = entity.Id }, entity);
     }
 
+    [Authorize(Policy = PermissionCodes.GroupManage)]
     [HttpPut("{id:guid}")]
     public async Task<IActionResult> Update(Guid id, [FromBody] DeviceGroupDto dto, CancellationToken ct)
     {
         var entity = await _db.DeviceGroups.FindAsync(new object[] { id }, ct);
         if (entity is null) return NotFound();
 
-        if (!_currentUser.CanAccessCenter(dto.CenterId)) return Forbid();
+        if (!await _access.CanAccessCenterAsync(dto.CenterId, ct)) return Forbid();
         if (!await _db.Centers.AnyAsync(x => x.Id == dto.CenterId, ct))
             return BadRequest(new { error = "مرکز مورد نظر یافت نشد" });
 
@@ -76,6 +88,7 @@ public class DeviceGroupsController : ControllerBase
         return Ok(entity);
     }
 
+    [Authorize(Policy = PermissionCodes.GroupManage)]
     [HttpDelete("{id:guid}")]
     public async Task<IActionResult> Delete(Guid id, CancellationToken ct)
     {

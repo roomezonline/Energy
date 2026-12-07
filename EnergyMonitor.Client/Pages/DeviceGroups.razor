@@ -1,10 +1,11 @@
 @page "/device-groups"
 @using System.Net.Http.Json
+@using EnergyMonitor.Domain.Security
 @inject HttpClient Http
 @inject AuthService Auth
 @inject ToastService Toast
 
-@if (Auth.IsInRole("Admin"))
+@if (Auth.HasPermission(PermissionCodes.GroupManage))
 {
 <div class="dgrp-container">
     <div class="dgrp-top">
@@ -172,7 +173,7 @@ else
     private GroupForm _form = new();
     private GroupItem? _deleteTarget;
 
-    protected override async Task OnInitializedAsync() { if (Auth.IsInRole("Admin")) await Load(); }
+    protected override async Task OnInitializedAsync() { if (Auth.HasPermission(PermissionCodes.GroupManage)) await Load(); }
     private async Task Load()
     {
         _loading = true; StateHasChanged();

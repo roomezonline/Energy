@@ -12,6 +12,7 @@ public class AppDbContext : DbContext
     public DbSet<Center> Centers => Set<Center>();
     public DbSet<User> Users => Set<User>();
     public DbSet<Device> Devices => Set<Device>();
+    public DbSet<BoardType> BoardTypes => Set<BoardType>();
     public DbSet<DeviceConfig> DeviceConfigs => Set<DeviceConfig>();
     public DbSet<EnergySnapshot> EnergySnapshots => Set<EnergySnapshot>();
     public DbSet<PhaseReading> PhaseReadings => Set<PhaseReading>();
@@ -32,6 +33,8 @@ public class AppDbContext : DbContext
     public DbSet<City> Cities => Set<City>();
     public DbSet<DeviceGroup> DeviceGroups => Set<DeviceGroup>();
     public DbSet<UserCenter> UserCenters => Set<UserCenter>();
+    public DbSet<Role> Roles => Set<Role>();
+    public DbSet<RolePermission> RolePermissions => Set<RolePermission>();
     public DbSet<TieredRate> TieredRates => Set<TieredRate>();
 
     // New entities for Iran tariff system
@@ -39,12 +42,18 @@ public class AppDbContext : DbContext
     public DbSet<YearlyBaseRate> YearlyBaseRates => Set<YearlyBaseRate>();
     public DbSet<ConsumerTypeYearlyConfig> ConsumerTypeYearlyConfigs => Set<ConsumerTypeYearlyConfig>();
     public DbSet<ConsumerTypeTieredRate> ConsumerTypeTieredRates => Set<ConsumerTypeTieredRate>();
+    public DbSet<ResidentialTariffBand> ResidentialTariffBands => Set<ResidentialTariffBand>();
 
     protected override void OnModelCreating(ModelBuilder model)
     {
+        // One schema for every table. See the web AppDbContext: the login's default schema
+        // used to differ from dbo, which split the tables across two schemas.
+        model.HasDefaultSchema("dbo");
+
         model.ApplyConfiguration(new CenterConfiguration());
         model.ApplyConfiguration(new UserConfiguration());
         model.ApplyConfiguration(new DeviceConfiguration());
+        model.ApplyConfiguration(new BoardTypeConfiguration());
         model.ApplyConfiguration(new DeviceConfigConfiguration());
         model.ApplyConfiguration(new EnergySnapshotConfiguration());
         model.ApplyConfiguration(new PhaseReadingConfiguration());
@@ -66,12 +75,15 @@ public class AppDbContext : DbContext
         model.ApplyConfiguration(new DeviceGroupConfiguration());
         model.ApplyConfiguration(new TieredRateConfiguration());
         model.ApplyConfiguration(new UserCenterConfiguration());
+        model.ApplyConfiguration(new RoleConfiguration());
+        model.ApplyConfiguration(new RolePermissionConfiguration());
 
         // New entity configurations
         model.ApplyConfiguration(new ConsumerTypeConfiguration());
         model.ApplyConfiguration(new YearlyBaseRateConfiguration());
         model.ApplyConfiguration(new ConsumerTypeYearlyConfigConfiguration());
         model.ApplyConfiguration(new ConsumerTypeTieredRateConfiguration());
+        model.ApplyConfiguration(new ResidentialTariffBandConfiguration());
 
         // Default precision for all decimal properties not explicitly configured
         foreach (var entity in model.Model.GetEntityTypes())

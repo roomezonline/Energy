@@ -1,5 +1,7 @@
 using EnergyMonitor.Application.Energy;
+using EnergyMonitor.Application.Interfaces;
 using EnergyMonitor.Data;
+using EnergyMonitor.Domain.Security;
 using EnergyMonitor.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -7,24 +9,29 @@ using Microsoft.EntityFrameworkCore;
 
 namespace EnergyMonitor.Controllers.V2;
 
-[Authorize(Roles = "SuperAdmin,RegionalAdmin,Admin,Operator,Viewer")]
+[Authorize(Policy = PermissionCodes.DashboardView)]
 [ApiController]
 [Route("api/v2/dashboard")]
 public class DashboardController : ControllerBase
 {
     private readonly AppDbContext _db;
     private readonly ICurrentUserService _currentUser;
+    private readonly ICenterAccess _access;
+    private readonly IEnergySnapshotReader _snapshotReader;
 
-    public DashboardController(AppDbContext db, ICurrentUserService currentUser)
+    public DashboardController(AppDbContext db, ICurrentUserService currentUser, ICenterAccess access,
+        IEnergySnapshotReader snapshotReader)
     {
         _db = db;
         _currentUser = currentUser;
+        _access = access;
+        _snapshotReader = snapshotReader;
     }
 
     [HttpGet("{centerId:guid}")]
     public async Task<IActionResult> Get(Guid centerId, CancellationToken ct)
     {
-        if (!_currentUser.CanAccessCenter(centerId)) return Forbid();
+        if (!await _access.CanAccessCenterAsync(centerId, ct)) return Forbid();
         var center = await _db.Centers.FindAsync(centerId);
         if (center is null) return NotFound();
 
@@ -48,12 +55,8 @@ public class DashboardController : ControllerBase
         var iranNow = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, iranTz);
         var todayUtc = TimeZoneInfo.ConvertTimeToUtc(iranNow.Date, iranTz);
 
-        var todayKWh = await _db.EnergyConsumptions
-            .Where(c => deviceIds.Contains(c.DeviceId) && c.Timestamp >= todayUtc
-                        && c.DeltaA >= 0 && c.DeltaA <= EnergyDeltaEngine.MaxStoredRowKWh
-                        && c.DeltaB >= 0 && c.DeltaB <= EnergyDeltaEngine.MaxStoredRowKWh
-                        && c.DeltaC >= 0 && c.DeltaC <= EnergyDeltaEngine.MaxStoredRowKWh)
-            .SumAsync(c => c.DeltaA + c.DeltaB + c.DeltaC, ct);
+        var todayKWh = (await _snapshotReader.GetDedupedTotalsAsync(
+            deviceIds, todayUtc, DateTime.UtcNow, ct)).Total;
 
         var alarms = await _db.AlarmLogs
             .Where(a => a.CenterId == centerId)
@@ -74,7 +77,7 @@ public class DashboardController : ControllerBase
     [HttpGet("{centerId:guid}/summary")]
     public async Task<IActionResult> GetSummary(Guid centerId, CancellationToken ct)
     {
-        if (!_currentUser.CanAccessCenter(centerId)) return Forbid();
+        if (!await _access.CanAccessCenterAsync(centerId, ct)) return Forbid();
         var center = await _db.Centers.FindAsync(centerId);
         if (center is null) return NotFound();
 
@@ -98,19 +101,11 @@ public class DashboardController : ControllerBase
         // Persian (Jalali) month start — NOT the Gregorian month boundary
         var monthStart = JalaliDateTimeHelper.PersianMonthStartUtc(DateTime.UtcNow);
 
-        var todayKWh = await _db.EnergyConsumptions
-            .Where(c => deviceIds.Contains(c.DeviceId) && c.Timestamp >= todayUtc
-                        && c.DeltaA >= 0 && c.DeltaA <= EnergyDeltaEngine.MaxStoredRowKWh
-                        && c.DeltaB >= 0 && c.DeltaB <= EnergyDeltaEngine.MaxStoredRowKWh
-                        && c.DeltaC >= 0 && c.DeltaC <= EnergyDeltaEngine.MaxStoredRowKWh)
-            .SumAsync(c => c.DeltaA + c.DeltaB + c.DeltaC, ct);
+        var todayKWh = (await _snapshotReader.GetDedupedTotalsAsync(
+            deviceIds, todayUtc, DateTime.UtcNow, ct)).Total;
 
-        var monthKWh = await _db.EnergyConsumptions
-            .Where(c => deviceIds.Contains(c.DeviceId) && c.Timestamp >= monthStart
-                        && c.DeltaA >= 0 && c.DeltaA <= EnergyDeltaEngine.MaxStoredRowKWh
-                        && c.DeltaB >= 0 && c.DeltaB <= EnergyDeltaEngine.MaxStoredRowKWh
-                        && c.DeltaC >= 0 && c.DeltaC <= EnergyDeltaEngine.MaxStoredRowKWh)
-            .SumAsync(c => c.DeltaA + c.DeltaB + c.DeltaC, ct);
+        var monthKWh = (await _snapshotReader.GetDedupedTotalsAsync(
+            deviceIds, monthStart, DateTime.UtcNow, ct)).Total;
 
         return Ok(new
         {

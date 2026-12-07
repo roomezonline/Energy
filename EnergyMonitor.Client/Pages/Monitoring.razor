@@ -1,11 +1,13 @@
 @page "/monitoring"
 @using System.Net.Http.Json
+@using EnergyMonitor.Domain.Security
 @using Microsoft.AspNetCore.Components.Rendering
 @implements IDisposable
 @inject HttpClient Http
 @inject IJSRuntime JS
 @inject NavigationManager Nav
 @inject AuthService Auth
+@inject WorkspaceService Workspace
 
 <div class="dashboard">
     <div class="loading-bar @(_isLoading ? "active" : "")"></div>
@@ -96,6 +98,14 @@
     }
     else
     {
+        // Header chips read straight from the last report the meter sent; nothing here is
+        // guessed. A device that never reported shows «بدون گزارش» instead of a fake version.
+        var _dev = _data.SelectedDevice;
+        var _fw = _dev?.FirmwareVersion?.Trim().TrimStart('v', 'V');
+        var _hasFw = !string.IsNullOrEmpty(_fw);
+        var _fwLive = _hasFw && _dev?.FirmwareReportedAt is DateTime _fwAt
+                      && (DateTime.UtcNow - _fwAt).TotalHours <= 24;
+
         <div class="info-card @(_data.Connected ? "online" : "offline")">
             <div class="ht-bar">
                 <div class="ht-left">
@@ -124,10 +134,16 @@
                         </div>
                     </div>
                     <div class="ht-meta">
-                        @if (!string.IsNullOrEmpty(_data.Center?.Code))
-                        { <span class="badge">@_data.Center.Code</span> }
-                        @if (!string.IsNullOrEmpty(_data.Center?.Province))
-                        { <span class="badge outline">@_data.Center.Province</span> }
+                        <span class="dev-chip dev-chip-id" title="شمارهٔ دستگاه">
+                            <span class="dev-chip-cap">دستگاه</span>
+                            <span class="dev-chip-val">@(_dev?.DeviceId ?? "—")</span>
+                        </span>
+                        <span class="dev-chip dev-chip-fw @(_hasFw ? (_fwLive ? "is-live" : "is-stale") : "is-empty")"
+                              title="@(_hasFw ? "نسخهٔ فریمور فعال روی دستگاه" : "دستگاه هنوز نسخهٔ فریمور خود را گزارش نکرده")">
+                            <span class="dev-chip-dot"></span>
+                            <span class="dev-chip-cap">فریمور</span>
+                            <span class="dev-chip-val">@(_hasFw ? "v" + _fw : "بدون گزارش")</span>
+                        </span>
                     </div>
                 </div>
                 <div class="ht-avatar">
@@ -140,17 +156,35 @@
                     }
                 </div>
             </div>
-            <div class="ht-footer">
-                @{
-                    var _updClass = !_data.Connected ? "upd-red" :
-                        (DateTime.UtcNow - (_data.LatestSnapshot?.Timestamp ?? DateTime.UtcNow)).TotalSeconds > 60 ? "upd-orange" : "upd-green";
-                }
+            @{
+                // Colour the strip from the same value the text shows. The old code used
+                // the snapshot age (which is forever when no PZEM data exists) while the
+                // text used LastSeenAt, so "16 seconds ago" sat on a red "offline" bar.
+                var _age = _data.LastContactAt is DateTime _lc
+                    ? (DateTime.UtcNow - _lc).TotalSeconds : double.MaxValue;
+                var _updClass = !_data.Connected ? "upd-red"
+                    : _age <= 30 ? "upd-green"
+                    : _age <= 120 ? "upd-orange" : "upd-red";
+            }
+            <div class="ht-footer @_updClass">
                 <span class="ht-update @_updClass">🕐 آخرین بروزرسانی: @_data.LastUpdateText</span>
             </div>
         </div>
 
         var s = _data.LatestSnapshot;
-        var isOnline = _data.Connected && s is not null;
+        var deviceOnline = _data.Connected;
+        var hasSnapshot = s is not null;
+        // "A stored row exists" is not the same as "the meter is measuring right now".
+        // When the PZEMs are unplugged (or the board is powered over USB only), the device
+        // keeps publishing heartbeats and the server stops writing snapshots, so the newest
+        // row stays frozen for days. Rendering it as a live reading is exactly what made an
+        // unpowered meter show 240 V / 0.66 A. Live gauges therefore need a FRESH row; the
+        // 3-minute rule is the same one the warning banner below uses, so the cards and the
+        // banner can never disagree.
+        var snapFresh = hasSnapshot && (DateTime.UtcNow - s!.Timestamp).TotalMinutes <= 3;
+        var isOnline = deviceOnline && snapFresh;
+        var ambientTemp = _data.AmbientTemperature is decimal at && at > -50m && at < 100m
+            ? (decimal?)at : null;
         var pc = _data.SelectedDevice?.PhaseCount ?? 3;
 
         var phaseAOn = isOnline && s!.VoltageA > 0;
@@ -179,35 +213,61 @@
         var loadCount = (hasLoadA ? 1 : 0) + (hasLoadB ? 1 : 0) + (hasLoadC ? 1 : 0);
         if (loadCount == 0) loadCount = 1;
 
+        // Display-only: a phase with no current has no meaningful PF. The PZEM register
+        // is noise at no-load, so the UI shows "—" instead of a misleading 0.00. This
+        // never changes the stored values or the PF used by alarms/billing.
+        var hasAnyLoad = hasLoadA || hasLoadB || hasLoadC;
+
         var avgV = isOnline ? ((hasVoltA ? s.VoltageA : 0) + (hasVoltB ? s.VoltageB : 0) + (hasVoltC ? s.VoltageC : 0)) / voltCount : 0;
         var avgI = isOnline ? ((hasLoadA ? (decimal)s.CurrentA : 0) + (hasLoadB ? (decimal)s.CurrentB : 0) + (hasLoadC ? (decimal)s.CurrentC : 0)) / loadCount : 0;
         var avgP = isOnline ? ((hasLoadA ? (decimal)s.PowerA : 0) + (hasLoadB ? (decimal)s.PowerB : 0) + (hasLoadC ? (decimal)s.PowerC : 0)) / loadCount : 0;
-        decimal Nz(decimal v) => v;
-        var sA = isOnline ? Nz((decimal)s.VoltageA * (decimal)s.CurrentA) : 0;
-        var sB = isOnline ? Nz((decimal)s.VoltageB * (decimal)s.CurrentB) : 0;
-        var sC = isOnline ? Nz((decimal)s.VoltageC * (decimal)s.CurrentC) : 0;
-        var qA = isOnline ? (decimal)Math.Sqrt((double)Math.Max(0, Nz(sA * sA) - Nz((decimal)s.PowerA * (decimal)s.PowerA))) : 0;
-        var qB = isOnline ? (decimal)Math.Sqrt((double)Math.Max(0, Nz(sB * sB) - Nz((decimal)s.PowerB * (decimal)s.PowerB))) : 0;
-        var qC = isOnline ? (decimal)Math.Sqrt((double)Math.Max(0, Nz(sC * sC) - Nz((decimal)s.PowerC * (decimal)s.PowerC))) : 0;
+        // Single source of truth: S, Q and total PF are measured/derived once by the
+        // device and stored verbatim in the snapshot. Recomputing them here is what
+        // produced numbers that disagreed with the device page.
+        var sA = isOnline ? (decimal)s!.ApparentA : 0;
+        var sB = isOnline ? (decimal)s!.ApparentB : 0;
+        var sC = isOnline ? (decimal)s!.ApparentC : 0;
+        var qA = isOnline ? (decimal)s!.ReactiveA : 0;
+        var qB = isOnline ? (decimal)s!.ReactiveB : 0;
+        var qC = isOnline ? (decimal)s!.ReactiveC : 0;
         var avgQ = ((hasLoadA ? qA : 0) + (hasLoadB ? qB : 0) + (hasLoadC ? qC : 0)) / loadCount;
-        var totalP = (hasLoadA ? (decimal)s.PowerA : 0) + (hasLoadB ? (decimal)s.PowerB : 0) + (hasLoadC ? (decimal)s.PowerC : 0);
+        var totalP = (hasLoadA ? (decimal)s!.PowerA : 0) + (hasLoadB ? (decimal)s!.PowerB : 0) + (hasLoadC ? (decimal)s!.PowerC : 0);
         var totalS = (hasLoadA ? sA : 0) + (hasLoadB ? sB : 0) + (hasLoadC ? sC : 0);
-        var avgPf = totalS > 0 ? Math.Clamp(totalP / totalS, 0, 1) : 0;
+        var avgPf = isOnline && s!.PfTotal > 0
+            ? Math.Clamp(s.PfTotal, 0, 1)
+            : (totalS > 0 ? Math.Clamp(totalP / totalS, 0, 1) : 0);
 
-        var ambientTemp = isOnline && s.Temperature > -50 && s.Temperature < 100 ? (decimal)s.Temperature : (decimal?)null;
         var tempPct = ambientTemp is null
             ? 0 : Math.Clamp(((double)ambientTemp.Value - (-10)) / 50.0 * 100, 0, 100);
 
-        decimal SafePct(decimal val, decimal scale) => val / scale * 100;
+        // Clamp every ring to 0..100. Voltage is offset by 180 V, so with no snapshot
+        // (avgV = 0) the raw percentage is -225 %; a negative dashoffset wraps around the
+        // circle and paints a phantom arc next to a "—" value. Clamping to 0 keeps the
+        // ring empty whenever there is no reading, and also when the value is below the
+        // scale's floor (e.g. 170 V) instead of wrapping past the top.
+        decimal SafePct(decimal val, decimal scale) => Math.Clamp(val / scale * 100, 0, 100);
         var voltPct = SafePct(avgV - 180, 80);
         var powerPct = SafePct(avgP, 10000);
         var reactivePct = SafePct(avgQ, 10000);
 
-        @if (!isOnline)
+        @if (!deviceOnline)
         {
             <div class="offline-banner">
                 <span class="offline-icon">⚠</span>
                 <span>دستگاه آفلاین است — آخرین ارتباط: @_data.LastUpdateText</span>
+            </div>
+        }
+        else if (_data.LastMeasurementAt is null || (DateTime.UtcNow - _data.LastMeasurementAt.Value).TotalMinutes > 3)
+        {
+            <div class="offline-banner warn">
+                <span class="offline-icon">ℹ</span>
+                <span>
+                    اتصال برقرار است، اما داده‌ای از فازها دریافت نشد.
+                    @if (_data.LastSnapshotAt is DateTime lastSnap)
+                    {
+                        <text> (آخرین اندازه‌گیری واقعی: @lastSnap.ToLocalTime().ToString("yyyy/MM/dd HH:mm"))</text>
+                    }
+                </span>
             </div>
         }
 
@@ -274,14 +334,14 @@
                 </defs>
             </svg>
 
-            <div class="cards @(isOnline ? "" : "offline")">
+            <div class="cards @(deviceOnline ? "" : "offline")">
                 <div class="card power">
                     <svg class="progress-ring" viewBox="0 0 108 108" width="120" height="120">
                         <circle class="ring-track" cx="54" cy="54" r="42"/>
                         <circle class="ring-fill" cx="54" cy="54" r="42"
                             stroke-dasharray="263.9" stroke-dashoffset="@(263.9m * (1 - powerPct / 100))" />
-                        <text x="54" y="48" text-anchor="middle" fill="var(--text)" font-size="20" font-weight="700">@SmartPower(avgP)</text>
-                        <text x="54" y="68" text-anchor="middle" fill="var(--text-light)" font-size="10">@SmartPowerUnit(avgP)</text>
+                        <text x="54" y="48" text-anchor="middle" fill="var(--text)" font-size="20" font-weight="700">@(isOnline ? SmartPower(avgP) : "—")</text>
+                        <text x="54" y="68" text-anchor="middle" fill="var(--text-light)" font-size="10">@(isOnline ? SmartPowerUnit(avgP) : "")</text>
                     </svg>
                     <svg class="card-sparkline" viewBox="0 0 100 20" preserveAspectRatio="none">
                         @if (_sparklinePower is not null) { <path d="@_sparklinePower.Area" fill="url(#grad-red)" /> <path d="@_sparklinePower.Line" class="sp-line" /> }
@@ -293,8 +353,8 @@
                         <circle class="ring-track" cx="54" cy="54" r="42"/>
                         <circle class="ring-fill" cx="54" cy="54" r="42"
                             stroke-dasharray="263.9" stroke-dashoffset="@(263.9m * (1 - reactivePct / 100))" />
-                        <text x="54" y="48" text-anchor="middle" fill="var(--text)" font-size="20" font-weight="700">@SmartReactive(avgQ)</text>
-                        <text x="54" y="68" text-anchor="middle" fill="var(--text-light)" font-size="10">@SmartReactiveUnit(avgQ)</text>
+                        <text x="54" y="48" text-anchor="middle" fill="var(--text)" font-size="20" font-weight="700">@(isOnline ? SmartReactive(avgQ) : "—")</text>
+                        <text x="54" y="68" text-anchor="middle" fill="var(--text-light)" font-size="10">@(isOnline ? SmartReactiveUnit(avgQ) : "")</text>
                     </svg>
                     <svg class="card-sparkline" viewBox="0 0 100 20" preserveAspectRatio="none">
                         @if (_sparklineReactive is not null) { <path d="@_sparklineReactive.Area" fill="url(#grad-gold)" /> <path d="@_sparklineReactive.Line" class="sp-line" /> }
@@ -306,7 +366,7 @@
                         <circle class="ring-track" cx="54" cy="54" r="42"/>
                         <circle class="ring-fill" cx="54" cy="54" r="42"
                             stroke-dasharray="263.9" stroke-dashoffset="@(263.9m * (1 - voltPct / 100))" />
-                        <text x="54" y="48" text-anchor="middle" fill="var(--text)" font-size="20" font-weight="700">@avgV.ToString("F1")</text>
+                        <text x="54" y="48" text-anchor="middle" fill="var(--text)" font-size="20" font-weight="700">@(isOnline ? avgV.ToString("F1") : "—")</text>
                         <text x="54" y="68" text-anchor="middle" fill="var(--text-light)" font-size="10">V</text>
                     </svg>
                     <svg class="card-sparkline" viewBox="0 0 100 20" preserveAspectRatio="none">
@@ -319,7 +379,7 @@
                         <circle class="ring-track" cx="54" cy="54" r="42"/>
                         <circle class="ring-fill" cx="54" cy="54" r="42"
                             stroke-dasharray="263.9" stroke-dashoffset="@(263.9m * (1 - (_currPct) / 100))" />
-                        <text x="54" y="48" text-anchor="middle" fill="var(--text)" font-size="20" font-weight="700">@avgI.ToString("F2")</text>
+                        <text x="54" y="48" text-anchor="middle" fill="var(--text)" font-size="20" font-weight="700">@(isOnline ? avgI.ToString("F2") : "—")</text>
                         <text x="54" y="68" text-anchor="middle" fill="var(--text-light)" font-size="10">A</text>
                     </svg>
                     <svg class="card-sparkline" viewBox="0 0 100 20" preserveAspectRatio="none">
@@ -332,7 +392,7 @@
                         <circle class="ring-track" cx="54" cy="54" r="42"/>
                         <circle class="ring-fill" cx="54" cy="54" r="42"
                             stroke-dasharray="263.9" stroke-dashoffset="@(263.9m * (1 - Math.Clamp((avgPf - 0.5m) / 0.5m * 100, 0, 100) / 100))" />
-                        <text x="54" y="48" text-anchor="middle" fill="var(--text)" font-size="20" font-weight="700">@avgPf.ToString("F2")</text>
+                        <text x="54" y="48" text-anchor="middle" fill="var(--text)" font-size="20" font-weight="700">@(isOnline && hasAnyLoad ? avgPf.ToString("F2") : "—")</text>
                         <text x="54" y="68" text-anchor="middle" fill="var(--text-light)" font-size="10">PF</text>
                     </svg>
                     <svg class="card-sparkline" viewBox="0 0 100 20" preserveAspectRatio="none">
@@ -413,6 +473,10 @@
             <div class="collapse-section @(_expandEnergy ? "expanded" : "")">
                 <button class="collapse-hdr" @onclick="() => _expandEnergy = !_expandEnergy">
                     <h2 class="section-title">مصرف انرژی</h2>
+                    @if ((_data.Consumption?.Backfill?.Count ?? 0) > 0)
+                    {
+                        <span class="bf-badge">@Fa((_data.Consumption?.Backfill?.Count ?? 0).ToString()) بازیابی</span>
+                    }
                     <span class="collapse-arrow">▾</span>
                 </button>
                 @if (_expandEnergy)
@@ -438,6 +502,68 @@
                             @if (pc >= 3)
                             {
                             <div class="cons-card"><div class="cons-lbl">پیک توان C</div><div class="cons-sub">@SmartPower(_data.Consumption?.PeakPowerC ?? 0)</div></div>
+                            }
+                        </div>
+
+                        @{
+                            var bf = _data.Consumption?.Backfill ?? new();
+                            var bfTotal = _data.Consumption?.BackfillTotalKWh ?? 0;
+                        }
+                        <div class="bf-card @(bf.Count > 0 ? "bf-card--warn" : "bf-card--ok")">
+                            <div class="bf-head">
+                                <div class="bf-title-wrap">
+                                    <span class="bf-ico">@(bf.Count > 0 ? "🕘" : "✅")</span>
+                                    <div>
+                                        <div class="bf-title">داده‌های بازیابی‌شده</div>
+                                        <div class="bf-sub">
+                                            @if (bf.Count > 0)
+                                            {
+                                                <span>@Fa(bf.Count.ToString()) بازهٔ ثبت‌شده با تأخیر در ۳۰ روز گذشته</span>
+                                            }
+                                            else
+                                            {
+                                                <span>در ۳۰ روز گذشته هیچ داده‌ای با تأخیر ثبت نشده است.</span>
+                                            }
+                                        </div>
+                                    </div>
+                                </div>
+                                @if (bf.Count > 0)
+                                {
+                                    <div class="bf-total">
+                                        <b>@SmartEnergy(bfTotal)</b>
+                                        <span>جمع بازیابی‌شده</span>
+                                    </div>
+                                }
+                            </div>
+                            @if (bf.Count > 0)
+                            {
+                                <div class="bf-table-wrap">
+                                    <table class="bf-table">
+                                        <thead>
+                                            <tr>
+                                                <th>از (شمسی)</th>
+                                                <th>تا (شمسی)</th>
+                                                <th>مدت</th>
+                                                <th>انرژی</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            @foreach (var e in bf)
+                                            {
+                                                <tr>
+                                                    <td class="ltr">@Fa(e.FromPersian)</td>
+                                                    <td class="ltr">@Fa(e.ToPersian)</td>
+                                                    <td>@Fa(FormatDuration(e.DurationMinutes))</td>
+                                                    <td class="ltr bf-kwh">@SmartEnergy(e.KWh)</td>
+                                                </tr>
+                                            }
+                                        </tbody>
+                                    </table>
+                                </div>
+                                <div class="bf-foot">
+                                    این بازه‌ها به‌صورت زنده به سرور نرسیده‌اند (قطعی اینترنت، Wi-Fi یا سرور)؛
+                                    انرژی از شمارندهٔ تجمعی خود کنتور بازیابی شده و در جمع مصرف لحاظ شده است.
+                                </div>
                             }
                         </div>
                     </div>
@@ -488,7 +614,10 @@
                                             @if (!string.IsNullOrEmpty(a.Phase)) { <span class="alarm-phase-badge">فاز @a.Phase</span> }
                                             @if (!string.IsNullOrEmpty(a.Message)) { <div class="alarm-row-msg">@a.Message</div> }
                                         </div>
-                                        <button class="alarm-resolve-btn" @onclick="() => ResolveAlarm(a.Id)" title="حل شد">✓</button>
+                                        @if (Auth.HasPermission(PermissionCodes.AlarmResolve))
+                                        {
+                                            <button class="alarm-resolve-btn" @onclick="() => ResolveAlarm(a.Id)" title="حل شد">✓</button>
+                                        }
                                         <button class="alarm-mute-btn @(silenced ? "muted" : "")" @onclick="() => ToggleMute(a.Id)" title="@(silenced ? "فعال کردن صدا" : "قطع صدا")">
                                             @(silenced ? "🔇" : "🔔")
                                         </button>
@@ -782,7 +911,10 @@
                                     <div class="phase-alarm-row-msg">@a.Message</div>
                                 }
                             </div>
-                            <button class="alarm-resolve-btn" @onclick="() => ResolveAlarm(a.Id)" title="حل شد">✓</button>
+                            @if (Auth.HasPermission(PermissionCodes.AlarmResolve))
+                            {
+                                <button class="alarm-resolve-btn" @onclick="() => ResolveAlarm(a.Id)" title="حل شد">✓</button>
+                            }
                             <button class="alarm-mute-btn @(silenced ? "muted" : "")" @onclick="() => ToggleMute(a.Id)" title="@(silenced ? "فعال کردن صدا" : "قطع صدا")">
                                 @(silenced ? "🔇" : "🔔")
                             </button>
@@ -813,6 +945,14 @@
     private ConsumptionDto? _sumData;
     private List<TariffRef> _tariffs = new();
     private Guid _selectedTariffId = Guid.Empty;
+    private bool _initialized;
+
+    /// <summary>Context passed by the workspace bar / a device card.</summary>
+    [Microsoft.AspNetCore.Components.SupplyParameterFromQuery(Name = "center")]
+    public Guid? QueryCenter { get; set; }
+
+    [Microsoft.AspNetCore.Components.SupplyParameterFromQuery(Name = "device")]
+    public string? QueryDevice { get; set; }
     private HashSet<int> _silencedAlarms = new();
     private string _billResult = "";
     private BillingResultDto? _billData;
@@ -872,19 +1012,9 @@
     {
         var snaps = _data?.ChartSnapshots;
         if (snaps == null || snaps.Count < 1) return;
-        var pc = _data?.SelectedDevice?.PhaseCount ?? 3;
         _sparklinePower = BuildSparkline(s => s.TotalPower, 0, 10000);
-        _sparklineReactive = BuildSparkline(s =>
-        {
-            var sA = (decimal)s.VoltageA * (decimal)s.CurrentA;
-            var qA = sA > 0 ? (decimal)Math.Sqrt((double)Math.Max(0, sA * sA - (decimal)s.PowerA * (decimal)s.PowerA)) : 0;
-            var sB = pc >= 2 ? (decimal)s.VoltageB * (decimal)s.CurrentB : 0;
-            var qB = sB > 0 ? (decimal)Math.Sqrt((double)Math.Max(0, sB * sB - (decimal)s.PowerB * (decimal)s.PowerB)) : 0;
-            var sC = pc >= 3 ? (decimal)s.VoltageC * (decimal)s.CurrentC : 0;
-            var qC = sC > 0 ? (decimal)Math.Sqrt((double)Math.Max(0, sC * sC - (decimal)s.PowerC * (decimal)s.PowerC)) : 0;
-            var cnt = (qA > 0 ? 1 : 0) + (qB > 0 ? 1 : 0) + (qC > 0 ? 1 : 0);
-            return cnt > 0 ? (qA + qB + qC) / cnt : 0;
-        }, 0, 10000);
+        // Reactive total is stored, never rebuilt from V/I/P here.
+        _sparklineReactive = BuildSparkline(s => s.ReactiveTotal, 0, 10000);
         _sparklineVoltage = BuildSparkline(s => s.VoltageA, 180, 260);
         _sparklineCurrent = BuildSparkline(s => s.CurrentA, 0, 50);
         _sparklinePf = BuildSparkline(s => s.PfA, 0.5m, 1);
@@ -900,6 +1030,8 @@
         var current = phase == "A" ? s?.CurrentA ?? 0 : phase == "B" ? s?.CurrentB ?? 0 : s?.CurrentC ?? 0;
         var power = phase == "A" ? s?.PowerA ?? 0 : phase == "B" ? s?.PowerB ?? 0 : s?.PowerC ?? 0;
         var pf = phase == "A" ? s?.PfA ?? 0 : phase == "B" ? s?.PfB ?? 0 : s?.PfC ?? 0;
+        // Same rule as the top gauge: PF is only meaningful while this phase carries load.
+        var hasLoad = phaseOn && current > 0;
         var color = PhaseColor(phase);
         var cls = $"phase-card phase-{phase.ToLower()}";
         if (!phaseOn) cls += " disconnected";
@@ -944,7 +1076,7 @@
             RenderStat(builder, "جریان", SmartCurrent(current), "var(--text)");
             RenderStat(builder, "توان", SmartPower(power) + " " + SmartPowerUnit(power), "var(--text)");
             RenderStat(builder, "توان راکتیو", SmartReactive(q) + " " + SmartReactiveUnit(q), "var(--text)");
-            RenderStat(builder, "ضریب توان", pf.ToString("F2"), "var(--text)");
+            RenderStat(builder, "ضریب توان", hasLoad ? pf.ToString("F2") : "—", "var(--text)");
             builder.CloseElement();
         }
         else
@@ -1065,7 +1197,7 @@
             builder.AddAttribute(46, "class", "gauge-params");
             RenderGaugeParam(builder, "جریان", current.ToString("F2") + " A", "var(--text)");
             RenderGaugeParam(builder, "توان", SmartPower(power) + " " + SmartPowerUnit(power), "var(--text)");
-            RenderGaugeParam(builder, "ضریب توان", pf.ToString("F2"), "var(--text)");
+            RenderGaugeParam(builder, "ضریب توان", hasLoad ? pf.ToString("F2") : "—", "var(--text)");
             builder.CloseElement();
         }
         builder.CloseElement();
@@ -1092,7 +1224,34 @@
             await LoadDevices(selectedFirst: true);
         if (!string.IsNullOrEmpty(_selectedDeviceId))
             await LoadData();
+        _initialized = true;
+        await Workspace.SyncSelectionAsync(_selectedCenterId == Guid.Empty ? null : _selectedCenterId, _selectedDeviceId);
         _refreshTimer = new Timer(async _ => await AutoRefresh(), null, 5000, 5000);
+    }
+
+    protected override async Task OnParametersSetAsync()
+    {
+        // The shared context bar changed the centre/device while this page is open.
+        if (!_initialized) return;
+
+        var wantedCenter = QueryCenter is Guid qc && qc != _selectedCenterId && _centers.Any(c => c.Id == qc)
+            ? QueryCenter
+            : null;
+
+        if (wantedCenter is Guid targetCenter)
+        {
+            await SelectCenter(targetCenter);
+            if (!string.IsNullOrWhiteSpace(QueryDevice) && _devices.Any(d => d.DeviceId == QueryDevice))
+                await SelectDevice(QueryDevice!);
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(QueryDevice)
+            && !string.Equals(QueryDevice, _selectedDeviceId, StringComparison.OrdinalIgnoreCase)
+            && _devices.Any(d => d.DeviceId == QueryDevice))
+        {
+            await SelectDevice(QueryDevice!);
+        }
     }
 
     private async Task LoadCenters()
@@ -1107,11 +1266,18 @@
             }
             if (_centers.Count > 0)
             {
-                var saved = await JS.InvokeAsync<string?>("localStorage.getItem", "dashboard_centerId");
-                if (!string.IsNullOrEmpty(saved) && Guid.TryParse(saved, out var gid) && _centers.Any(c => c.Id == gid))
-                    _selectedCenterId = gid;
+                if (QueryCenter is Guid queryCenter && _centers.Any(c => c.Id == queryCenter))
+                {
+                    _selectedCenterId = queryCenter;
+                }
                 else
-                    _selectedCenterId = _centers[0].Id;
+                {
+                    var saved = await JS.InvokeAsync<string?>("localStorage.getItem", "dashboard_centerId");
+                    if (!string.IsNullOrEmpty(saved) && Guid.TryParse(saved, out var gid) && _centers.Any(c => c.Id == gid))
+                        _selectedCenterId = gid;
+                    else
+                        _selectedCenterId = _centers[0].Id;
+                }
             }
         }
         catch (Exception ex)
@@ -1136,11 +1302,18 @@
             }
             if (_devices.Count > 0)
             {
-                var saved = await JS.InvokeAsync<string?>("localStorage.getItem", "dashboard_deviceId");
-                if (!string.IsNullOrEmpty(saved) && _devices.Any(d => d.DeviceId == saved))
-                    _selectedDeviceId = saved;
-                else if (selectedFirst)
-                    _selectedDeviceId = _devices[0].DeviceId;
+                if (!string.IsNullOrWhiteSpace(QueryDevice) && _devices.Any(d => d.DeviceId == QueryDevice))
+                {
+                    _selectedDeviceId = QueryDevice!;
+                }
+                else
+                {
+                    var saved = await JS.InvokeAsync<string?>("localStorage.getItem", "dashboard_deviceId");
+                    if (!string.IsNullOrEmpty(saved) && _devices.Any(d => d.DeviceId == saved))
+                        _selectedDeviceId = saved;
+                    else if (selectedFirst)
+                        _selectedDeviceId = _devices[0].DeviceId;
+                }
             }
         }
         catch { }
@@ -1221,11 +1394,10 @@
         if (centerId == _selectedCenterId) return;
         _selectedCenterId = centerId;
         _selectedDeviceId = "";
-        await JS.InvokeVoidAsync("localStorage.setItem", "dashboard_centerId", centerId.ToString());
-        await JS.InvokeVoidAsync("localStorage.removeItem", "dashboard_deviceId");
         _isChangingDevice = true;
         StateHasChanged();
         await LoadDevices(selectedFirst: true);
+        await Workspace.SyncSelectionAsync(_selectedCenterId, _selectedDeviceId);
         await LoadData();
         _isChangingDevice = false;
         StateHasChanged();
@@ -1236,7 +1408,7 @@
         _showDeviceModal = false;
         if (deviceId == _selectedDeviceId) return;
         _selectedDeviceId = deviceId;
-        await JS.InvokeVoidAsync("localStorage.setItem", "dashboard_deviceId", deviceId);
+        await Workspace.SyncSelectionAsync(_selectedCenterId, _selectedDeviceId);
         _isChangingDevice = true;
         StateHasChanged();
         await LoadData();
@@ -1276,6 +1448,29 @@
         if (e >= 1000) return (e / 1000).ToString("F3") + " MWh";
         if (e >= 1) return e.ToString("F3") + " kWh";
         return (e * 1000).ToString("F1") + " Wh";
+    }
+
+    private static string FormatDuration(double minutes)
+    {
+        var total = (int)Math.Round(minutes);
+        if (total < 1) return "کمتر از ۱ دقیقه";
+        var days = total / 1440;
+        var hours = (total % 1440) / 60;
+        var mins = total % 60;
+        var parts = new List<string>();
+        if (days > 0) parts.Add($"{days} روز");
+        if (hours > 0) parts.Add($"{hours} ساعت");
+        if (mins > 0 && days == 0) parts.Add($"{mins} دقیقه");
+        return parts.Count == 0 ? "کمتر از ۱ دقیقه" : string.Join(" و ", parts);
+    }
+
+    private static string Fa(string s)
+    {
+        if (string.IsNullOrEmpty(s)) return s;
+        var sb = new System.Text.StringBuilder(s.Length);
+        foreach (var ch in s)
+            sb.Append(ch is >= '0' and <= '9' ? (char)('\u06F0' + (ch - '0')) : ch);
+        return sb.ToString();
     }
 
     private string SmartReactive(decimal v)

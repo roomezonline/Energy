@@ -14,6 +14,8 @@ public class DeviceConfiguration : IEntityTypeConfiguration<Device>
         builder.Property(x => x.DisplayName).HasMaxLength(200);
         builder.Property(x => x.Location).HasMaxLength(500);
         builder.Property(x => x.ApiKeyHash).HasMaxLength(500);
+        builder.Property(x => x.HardwareTag).HasMaxLength(32);
         builder.HasOne(x => x.DeviceGroup).WithMany(x => x.Devices).HasForeignKey(x => x.DeviceGroupId);
+        builder.HasOne(x => x.BoardType).WithMany().HasForeignKey(x => x.BoardTypeId);
     }
 }

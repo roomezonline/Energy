@@ -4,6 +4,13 @@ namespace EnergyMonitor.Application.Energy;
 public sealed record SnapshotHourCount(DateTime HourUtc, int Count);
 
 /// <summary>
+/// A period the server did not see live and recovered later from the meter's cumulative
+/// counter (see <c>EnergyBackfillEpisodes</c>). The energy was measured by the meter, so
+/// the hours it covers were not "missing" — they were delivered late.
+/// </summary>
+public sealed record RecoveredPeriod(DateTime FromUtc, DateTime ToUtc, decimal KWh);
+
+/// <summary>
 /// Thresholds for deciding whether a billing period was actually measured.
 ///
 /// Calibration answers "does this meter count correctly?". These thresholds answer a
@@ -43,6 +50,16 @@ public sealed class DataCompletenessResult
     public int SampleCount { get; init; }
     public bool IsComplete { get; init; }
     public IReadOnlyList<string> Issues { get; init; } = Array.Empty<string>();
+
+    /// <summary>
+    /// Hours that have no snapshot of their own but are covered by a recovered period
+    /// (outage energy that arrived late). They count towards coverage because the meter
+    /// did measure them; they are reported separately so the invoice can say so.
+    /// </summary>
+    public decimal RecoveredHours { get; init; }
+
+    /// <summary>Recovered energy inside the period, in kWh.</summary>
+    public decimal RecoveredKWh { get; init; }
 }
 
 /// <summary>
@@ -56,7 +73,8 @@ public static class DataCompletenessEngine
         IReadOnlyList<SnapshotHourCount> hours,
         DateTime fromUtc,
         DateTime toUtc,
-        DataCompletenessThresholds? thresholds = null)
+        DataCompletenessThresholds? thresholds = null,
+        IReadOnlyList<RecoveredPeriod>? recovered = null)
     {
         var t = thresholds ?? new DataCompletenessThresholds();
 
@@ -83,10 +101,20 @@ public static class DataCompletenessEngine
             counts[key] = current + Math.Max(0, h.Count);
         }
 
+        // Recovered periods are clipped to the billing window and merged, so overlapping
+        // episodes cannot count the same minute twice.
+        var recoveredIntervals = ClipAndMerge(recovered, fromUtc, toUtc);
+        var recoveredKWh = recoveredIntervals.Count == 0
+            ? 0m
+            : Math.Round(recovered!
+                .Where(r => r.ToUtc > fromUtc && r.FromUtc < toUtc)
+                .Sum(r => r.KWh), 4);
+
         decimal coveredHours = 0m;
         decimal maxGap = 0m;
         decimal currentGap = 0m;
         decimal missingHours = 0m;
+        decimal recoveredHours = 0m;
         var totalSamples = counts.Values.Sum();
 
         // Walk every clock hour that overlaps the period. A boundary hour contributes only
@@ -100,23 +128,35 @@ public static class DataCompletenessEngine
             if (weight <= 0) continue;
 
             counts.TryGetValue(slot, out var sampleCount);
-            var covered = sampleCount >= t.MinSamplesPerHour;
+            var snapCovered = sampleCount >= t.MinSamplesPerHour;
 
-            if (covered)
+            // Energy recovered for this slice was measured by the meter, just delivered
+            // late. Counting it as covered is what stops a long outage from blocking the
+            // invoice even though every kWh of it was recovered.
+            var recWeight = recoveredIntervals.Count == 0
+                ? 0m
+                : (decimal)OverlapHours(recoveredIntervals, slotStart, slotEnd);
+            if (recWeight > weight) recWeight = weight;
+
+            var effective = snapCovered ? weight : recWeight;
+            coveredHours += effective;
+            if (!snapCovered) recoveredHours += recWeight;
+
+            var uncovered = weight - effective;
+            if (uncovered <= 0)
             {
-                coveredHours += weight;
                 currentGap = 0;
             }
             else
             {
-                missingHours += weight;
-                currentGap += weight;
+                missingHours += uncovered;
+                currentGap += uncovered;
                 if (currentGap > maxGap) maxGap = currentGap;
             }
         }
 
         var coveragePercent = Math.Round(coveredHours / periodHours * 100m, 2);
-        var hasAnyData = totalSamples > 0;
+        var hasAnyData = totalSamples > 0 || recoveredHours > 0;
 
         var issues = new List<string>(3);
         if (!hasAnyData)
@@ -139,8 +179,59 @@ public static class DataCompletenessEngine
             MissingHours = (int)Math.Round(missingHours),
             SampleCount = totalSamples,
             IsComplete = hasAnyData && coveragePercent >= t.MinCoveragePercent && maxGap <= t.MaxGapHours,
-            Issues = issues
+            Issues = issues,
+            RecoveredHours = Math.Round(recoveredHours, 2),
+            RecoveredKWh = recoveredKWh
         };
+    }
+
+    /// <summary>
+    /// Clips every recovered period to the billing window and merges the ones that touch,
+    /// so <see cref="OverlapHours"/> can sum a slot without double counting.
+    /// </summary>
+    private static List<(DateTime From, DateTime To)> ClipAndMerge(
+        IReadOnlyList<RecoveredPeriod>? recovered, DateTime fromUtc, DateTime toUtc)
+    {
+        var result = new List<(DateTime From, DateTime To)>();
+        if (recovered is null || recovered.Count == 0) return result;
+
+        var clipped = new List<(DateTime From, DateTime To)>(recovered.Count);
+        foreach (var r in recovered)
+        {
+            var from = r.FromUtc < fromUtc ? fromUtc : r.FromUtc;
+            var to = r.ToUtc > toUtc ? toUtc : r.ToUtc;
+            if (to > from) clipped.Add((from, to));
+        }
+
+        clipped.Sort((x, y) => x.From.CompareTo(y.From));
+        foreach (var interval in clipped)
+        {
+            if (result.Count > 0 && interval.From <= result[^1].To)
+            {
+                if (interval.To > result[^1].To)
+                    result[^1] = (result[^1].From, interval.To);
+            }
+            else
+            {
+                result.Add(interval);
+            }
+        }
+
+        return result;
+    }
+
+    private static double OverlapHours(List<(DateTime From, DateTime To)> merged, DateTime start, DateTime end)
+    {
+        double total = 0;
+        foreach (var interval in merged)
+        {
+            if (interval.To <= start) continue;
+            if (interval.From >= end) break;
+            var from = interval.From > start ? interval.From : start;
+            var to = interval.To < end ? interval.To : end;
+            if (to > from) total += (to - from).TotalHours;
+        }
+        return total;
     }
 
     private static DateTime FloorHour(DateTime value) => new(

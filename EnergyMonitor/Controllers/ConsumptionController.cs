@@ -1,5 +1,6 @@
 using EnergyMonitor.Application.Energy;
 using EnergyMonitor.Data;
+using EnergyMonitor.Domain.Security;
 using EnergyMonitor.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -15,7 +16,7 @@ namespace EnergyMonitor.Controllers;
 /// first one), applies the shared sanity bounds, honours device-scoped limits and
 /// evaluates each limit on its real period (Saturday-based weeks, Persian months).
 /// </summary>
-[Authorize]
+[Authorize(Policy = PermissionCodes.MonitorView)]
 [ApiController]
 [Route("api/consumption")]
 public class ConsumptionController : ControllerBase

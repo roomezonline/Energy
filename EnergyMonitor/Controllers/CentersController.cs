@@ -1,40 +1,52 @@
 using System.ComponentModel.DataAnnotations;
 using EnergyMonitor.Data;
+using EnergyMonitor.Domain.Security;
+using EnergyMonitor.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 
 namespace EnergyMonitor.Controllers;
 
-[Authorize(Roles = "SuperAdmin,RegionalAdmin,Admin")]
+[Authorize]
 [ApiController]
 [Route("api/centers")]
 public class CentersController : ControllerBase
 {
     private readonly AppDbContext _db;
     private readonly IWebHostEnvironment _env;
+    private readonly ICenterAccess _access;
 
-    public CentersController(AppDbContext db, IWebHostEnvironment env)
+    public CentersController(AppDbContext db, IWebHostEnvironment env, ICenterAccess access)
     {
         _db = db;
         _env = env;
+        _access = access;
     }
 
     [HttpGet]
-    public async Task<IActionResult> GetAll()
+    public async Task<IActionResult> GetAll(CancellationToken ct)
     {
-        var centers = await _db.Centers.AsNoTracking().ToListAsync();
+        var allowed = await _access.AllowedCenterIdsAsync(ct);
+
+        var query = _db.Centers.AsNoTracking();
+        if (allowed is not null)
+            query = query.Where(c => allowed.Contains(c.Id));
+
+        var centers = await query.ToListAsync(ct);
         return Ok(centers);
     }
 
     [HttpGet("{id:guid}")]
-    public async Task<IActionResult> Get(Guid id)
+    public async Task<IActionResult> Get(Guid id, CancellationToken ct)
     {
-        var center = await _db.Centers.FindAsync(id);
+        var center = await _db.Centers.FindAsync(new object?[] { id }, ct);
         if (center == null) return NotFound();
+        if (!await _access.CanAccessCenterAsync(center.Id, ct)) return Forbid();
         return Ok(center);
     }
 
+    [Authorize(Policy = PermissionCodes.CenterManage)]
     [HttpPost]
     public async Task<IActionResult> Create([FromBody] CenterCreateDto dto)
     {
@@ -54,11 +66,13 @@ public class CentersController : ControllerBase
         return CreatedAtAction(nameof(Get), new { id = center.Id }, center);
     }
 
+    [Authorize(Policy = PermissionCodes.CenterManage)]
     [HttpPut("{id:guid}")]
     public async Task<IActionResult> Update(Guid id, [FromBody] CenterCreateDto dto)
     {
         var center = await _db.Centers.FindAsync(id);
         if (center == null) return NotFound();
+        if (!await _access.CanAccessCenterAsync(center.Id)) return Forbid();
 
         if (await _db.Centers.AnyAsync(c => c.Code == dto.Code && c.Id != id))
             return Conflict(new { error = "?? ???? ?????? ???" });
@@ -72,11 +86,13 @@ public class CentersController : ControllerBase
         return Ok(center);
     }
 
+    [Authorize(Policy = PermissionCodes.CenterManage)]
     [HttpDelete("{id:guid}")]
     public async Task<IActionResult> Delete(Guid id)
     {
         var center = await _db.Centers.FindAsync(id);
         if (center == null) return NotFound();
+        if (!await _access.CanAccessCenterAsync(center.Id)) return Forbid();
 
         if (await _db.Devices.AnyAsync(d => d.CenterId == id))
             return Conflict(new { error = "??? ???? ????? ?????? ???? ???. ????? ????????? ?? ??? ????." });
@@ -102,11 +118,13 @@ public class CentersController : ControllerBase
         return true;
     }
 
+    [Authorize(Policy = PermissionCodes.CenterManage)]
     [HttpPut("{id:guid}/image")]
     public async Task<IActionResult> UploadImage(Guid id, [FromForm] CenterImageDto dto)
     {
         var center = await _db.Centers.FindAsync(id);
         if (center == null) return NotFound();
+        if (!await _access.CanAccessCenterAsync(center.Id)) return Forbid();
 
         if (dto.Image != null)
         {
@@ -130,11 +148,13 @@ public class CentersController : ControllerBase
         return Ok(center);
     }
 
+    [Authorize(Policy = PermissionCodes.CenterManage)]
     [HttpDelete("{id:guid}/image")]
     public async Task<IActionResult> DeleteImage(Guid id)
     {
         var center = await _db.Centers.FindAsync(id);
         if (center == null) return NotFound();
+        if (!await _access.CanAccessCenterAsync(center.Id)) return Forbid();
 
         if (!string.IsNullOrEmpty(center.ImageFileName))
         {

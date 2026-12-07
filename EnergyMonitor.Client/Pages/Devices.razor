@@ -1,12 +1,14 @@
 @page "/devices"
 @using System.Net.Http.Json
+@using EnergyMonitor.Domain.Security
 @inject HttpClient Http
 @inject NavigationManager Nav
 @inject IJSRuntime JS
 @inject AuthService Auth
 @inject ToastService Toast
+@inject WorkspaceService Workspace
 
-@if (Auth.IsInRole("Admin"))
+@if (Auth.HasPermission(PermissionCodes.DeviceView))
 {
 <div class="dev-container">
     <div class="dev-top">
@@ -15,13 +17,65 @@
             <h2 class="dev-title">مدیریت دستگاه‌ها</h2>
         </div>
         <div class="dev-top-r">
+            @if (Auth.HasPermission(PermissionCodes.FirmwareView))
+            {
+                <a class="dev-btn dev-btn-fw" href="@FirmwareHref()" title="نسخه و به‌روزرسانی فریمور همهٔ دستگاه‌ها">
+                    🧩 فریمور
+                </a>
+            }
             <button class="dev-btn dev-btn-help" @onclick="() => _showHelp = true" title="راهنما">❓</button>
-            <button class="dev-btn dev-btn-key" @onclick="BulkIssueKeys" disabled="@_keyBusy">
-                🔑 صدور کلید برای دستگاه‌های بدون کلید
-            </button>
-            <button class="dev-btn dev-btn-add" @onclick="OpenCreate">+ دستگاه جدید</button>
+            @if (Auth.HasPermission(PermissionCodes.DeviceKeyIssue))
+            {
+                <button class="dev-btn dev-btn-key" @onclick="BulkIssueKeys" disabled="@_keyBusy">
+                    🔑 صدور کلید برای دستگاه‌های بدون کلید
+                </button>
+            }
+            @if (Auth.HasPermission(PermissionCodes.DeviceManage))
+            {
+                <button class="dev-btn dev-btn-add" @onclick="OpenCreate">+ دستگاه جدید</button>
+            }
         </div>
     </div>
+
+    @if (!_loading && _devices.Count > 0)
+    {
+        <div class="dev-tools">
+            <div class="dev-search">
+                <span class="dev-search-ico">🔍</span>
+                <input class="dev-search-in" type="search" placeholder="جستجو در شماره، نام، MAC، موقعیت یا مرکز…"
+                       @bind="_search" @bind:event="oninput" />
+                @if (_search.Length > 0)
+                {
+                    <button type="button" class="dev-search-x" @onclick="ClearSearch" title="پاک کردن جستجو">×</button>
+                }
+            </div>
+            <div class="dev-status" role="group" aria-label="فیلتر وضعیت دستگاه">
+                <button type="button" class="dev-status-btn @(_statusFilter == "" ? "on" : "")" @onclick='() => SetStatus("")'>همه</button>
+                <button type="button" class="dev-status-btn @(_statusFilter == "online" ? "on" : "")" @onclick='() => SetStatus("online")'>
+                    <span class="dev-status-dot on"></span>آنلاین <span class="dev-filter-n">@OnlineCount</span>
+                </button>
+                <button type="button" class="dev-status-btn @(_statusFilter == "offline" ? "on" : "")" @onclick='() => SetStatus("offline")'>
+                    <span class="dev-status-dot off"></span>آفلاین <span class="dev-filter-n">@(_devices.Count - OnlineCount)</span>
+                </button>
+            </div>
+        </div>
+    }
+
+    @if (_centers.Count > 0)
+    {
+        <div class="dev-filters" role="tablist" aria-label="فیلتر مرکز">
+            <button type="button" class="dev-filter @(_centerFilter is null ? "on" : "")" @onclick="() => SetCenterFilter(null)">
+                همه مراکز <span class="dev-filter-n">@_devices.Count</span>
+            </button>
+            @foreach (var c in _centers)
+            {
+                var count = _devices.Count(d => d.CenterId == c.Id);
+                <button type="button" class="dev-filter @(_centerFilter == c.Id ? "on" : "")" @onclick="() => SetCenterFilter(c.Id)">
+                    @c.Name <span class="dev-filter-n">@count</span>
+                </button>
+            }
+        </div>
+    }
 
     @if (_centers.Count == 0)
     {
@@ -47,10 +101,19 @@
             <div class="dev-empty-d">روی «+ دستگاه جدید» کلیک کنید تا اولین دستگاه را اضافه کنید.</div>
         </div>
     }
+    else if (FilteredDevices.Count == 0)
+    {
+        <div class="dev-empty">
+            <div class="dev-empty-icon">🔎</div>
+            <div class="dev-empty-t">دستگاهی با این فیلترها پیدا نشد</div>
+            <div class="dev-empty-d">عبارت جستجو، مرکز یا وضعیت دیگری را امتحان کنید.</div>
+            <button class="dev-btn dev-btn-add" @onclick="ClearFilters">پاک کردن فیلترها</button>
+        </div>
+    }
     else
     {
         <div class="dev-grid">
-            @foreach (var d in _devices)
+            @foreach (var d in FilteredDevices)
             {
                 string lastSeenClass = "";
                 if (d.LastSeenAt.HasValue)
@@ -76,7 +139,7 @@
                             }
                             <div class="dev-card-i">
                                 <span class="dev-card-il">مرکز</span>
-                                <span class="dev-card-iv">@d.CenterName</span>
+                                <a class="dev-card-link" href="@CenterHref(d.CenterId)" title="نمایش دستگاه‌های این مرکز">@d.CenterName</a>
                             </div>
                             @if (!string.IsNullOrEmpty(d.Location))
                             {
@@ -88,6 +151,40 @@
                             <div class="dev-card-i">
                                 <span class="dev-card-il">فاز</span>
                                 <span class="dev-card-iv">@d.PhaseCount</span>
+                            </div>
+                            <div class="dev-card-i">
+                                <span class="dev-card-il">نوع برد</span>
+                                <span class="dev-card-iv">
+                                    @if (!string.IsNullOrWhiteSpace(d.BoardName))
+                                    {
+                                        <span>@d.BoardName</span>
+                                        @if (d.BoardMismatch)
+                                        {
+                                            <span class="dev-badge-mismatch" title="تگ گزارش‌شدهٔ دستگاه با برد انتخابی سازگار نیست">⚠ تگ ناسازگار</span>
+                                        }
+                                    }
+                                    else
+                                    {
+                                        <span class="dev-fw-na">تعیین نشده</span>
+                                    }
+                                </span>
+                            </div>
+                            <div class="dev-card-i">
+                                <span class="dev-card-il">فریمور</span>
+                                <span class="dev-card-iv">
+                                    @if (!string.IsNullOrWhiteSpace(d.FirmwareVersion))
+                                    {
+                                        <span class="dev-fw ltr">v@(d.FirmwareVersion)</span>
+                                        @if (d.FirmwareUpdatedAt is DateTime fwAt)
+                                        {
+                                            <span class="dev-key-date"> · @fwAt.ToPersianDateTime()</span>
+                                        }
+                                    }
+                                    else
+                                    {
+                                        <span class="dev-fw-na">نامشخص</span>
+                                    }
+                                </span>
                             </div>
                             <div class="dev-card-i">
                                 <span class="dev-card-il">کلید API</span>
@@ -108,6 +205,24 @@
                             </div>
                         </div>
                     </div>
+                    <div class="dev-card-jump">
+                        @if (Auth.HasPermission(PermissionCodes.MonitorView))
+                        {
+                            <a class="dev-jump" href="@DeviceHref("/monitoring", d)">📊 پایش</a>
+                        }
+                        @if (Auth.HasPermission(PermissionCodes.ConfigView))
+                        {
+                            <a class="dev-jump" href="@DeviceHref("/config", d)">⚙ تنظیمات</a>
+                        }
+                        @if (Auth.HasPermission(PermissionCodes.CalibrationView))
+                        {
+                            <a class="dev-jump" href="@DeviceHref("/calibration", d)">🔐 کالیبراسیون</a>
+                        }
+                        @if (Auth.HasPermission(PermissionCodes.ReportView))
+                        {
+                            <a class="dev-jump" href="@DeviceHref("/reports", d)">📈 گزارش</a>
+                        }
+                    </div>
                     <div class="dev-card-ftr">
                         <div class="dev-card-ls @lastSeenClass">
                             @if (d.LastSeenAt.HasValue)
@@ -120,11 +235,23 @@
                             }
                         </div>
                         <div class="dev-card-acts">
-                            <button class="dev-btn-sm dev-btn-key" @onclick="() => IssueKey(d)" disabled="@_keyBusy" title="صدور یا چرخش کلید دستگاه">
-                                🔑 کلید
-                            </button>
-                            <button class="dev-btn-sm dev-btn-edit" @onclick="() => OpenEdit(d)">ویرایش</button>
-                            <button class="dev-btn-sm dev-btn-del" @onclick="() => ConfirmDelete(d)">حذف</button>
+                            @if (Auth.HasPermission(PermissionCodes.FirmwareDeploy) && d.IsActive)
+                            {
+                                <button class="dev-btn-sm dev-btn-fw" @onclick="() => _fwTarget = d" title="ارسال فرمان به‌روزرسانی فریمور به این دستگاه">
+                                    ⬆️ فریمور
+                                </button>
+                            }
+                            @if (Auth.HasPermission(PermissionCodes.DeviceKeyIssue))
+                            {
+                                <button class="dev-btn-sm dev-btn-key" @onclick="() => IssueKey(d)" disabled="@_keyBusy" title="صدور یا چرخش کلید دستگاه">
+                                    🔑 کلید
+                                </button>
+                            }
+                            @if (Auth.HasPermission(PermissionCodes.DeviceManage))
+                            {
+                                <button class="dev-btn-sm dev-btn-edit" @onclick="() => OpenEdit(d)">ویرایش</button>
+                                <button class="dev-btn-sm dev-btn-del" @onclick="() => ConfirmDelete(d)">حذف</button>
+                            }
                         </div>
                     </div>
                 </div>
@@ -146,14 +273,43 @@
             <div class="dev-mb">
                 <p class="dev-mb-intro"><strong>دستگاه اندازه‌گیری</strong> سخت‌افزاری است که در یک مرکز نصب می‌شود و مصرف انرژی را ثبت می‌کند.</p>
                 <div class="dev-mb-step"><span class="dev-step-n">۱</span><span>ابتدا <strong>مرکز</strong> مربوطه را ایجاد کرده باشید.</span></div>
-                <div class="dev-mb-step"><span class="dev-step-n">۲</span><span>شناسه یکتا به صورت خودکار تولید می‌شود — در صورت نیاز می‌توانید آن را تغییر دهید.</span></div>
+                <div class="dev-mb-step"><span class="dev-step-n">۲</span><span>شماره دستگاه به‌صورت خودکار (مثل <b class="ltr">AYSAD-001</b>) بر اساس آخرین شماره ساخته می‌شود و قابل تغییر نیست.</span></div>
                 <div class="dev-mb-step"><span class="dev-step-n">۳</span><span>مرکز مربوطه را انتخاب کنید — دستگاه به آن مرکز متصل می‌شود.</span></div>
                 <div class="dev-mb-step"><span class="dev-step-n">۴</span><span>تعداد فازها را انتخاب کنید (۱ یا ۳ فاز).</span></div>
                 <div class="dev-mb-tip">💡 دستگاه‌های فعال در داشبورد و محاسبه صورتحساب استفاده می‌شوند.</div>
-                <div class="dev-mb-warn">⚠️ شناسه دستگاه باید با شناسه فیزیکی دستگاه یکسان باشد — می‌توانید مقدار پیش‌فرض را تغییر دهید.</div>
+                <div class="dev-mb-warn">⚠️ شماره دستگاه یک شناسهٔ ثابت است؛ بعد از ساخت قابل ویرایش نیست و تاریخچهٔ داده به آن وابسته است.</div>
             </div>
             <div class="dev-mf">
                 <button class="dev-btn dev-btn-help" @onclick="() => _showHelp = false">متوجه شدم</button>
+            </div>
+        </div>
+    </div>
+}
+
+@* Firmware update confirm *@
+@if (_fwTarget is not null)
+{
+    <div class="dev-overlay" @onclick="() => _fwTarget = null">
+        <div class="dev-modal dev-modal-fw" @onclick:stopPropagation>
+            <div class="dev-mh">
+                <span class="dev-mh-icon">⬆️</span>
+                <span class="dev-mh-t">به‌روزرسانی فریمور</span>
+                <button class="dev-mh-x" @onclick="() => _fwTarget = null">&times;</button>
+            </div>
+            <div class="dev-mb">
+                <p class="dev-mb-intro">
+                    فرمان به‌روزرسانی برای <strong class="ltr">@_fwTarget.DeviceId</strong> ثبت می‌شود و در پاسخ انتشار بعدی به دستگاه می‌رسد.
+                </p>
+                <div class="dev-mb-step"><span class="dev-step-n">۱</span><span>نسخهٔ فعلی دستگاه: <b class="ltr">v@(_fwTarget.FirmwareVersion ?? "نامشخص")</b></span></div>
+                <div class="dev-mb-step"><span class="dev-step-n">۲</span><span>دستگاه فایل را از سرور می‌گیرد، نصب می‌کند و ری‌استارت می‌شود.</span></div>
+                <div class="dev-mb-step"><span class="dev-step-n">۳</span><span>نتیجه، همراه با نسخهٔ قبلی و جدید، در صفحهٔ <strong>فریمور</strong> ثبت می‌شود.</span></div>
+                <div class="dev-mb-tip">💡 نسخهٔ هدف همان نسخهٔ فعال در صفحهٔ فریمور است.</div>
+            </div>
+            <div class="dev-mf">
+                <button class="dev-btn" @onclick="() => _fwTarget = null" disabled="@_fwBusy">انصراف</button>
+                <button class="dev-btn dev-btn-fw" @onclick="ConfirmFirmware" disabled="@_fwBusy">
+                    @(_fwBusy ? "در حال ارسال…" : "ثبت فرمان")
+                </button>
             </div>
         </div>
     </div>
@@ -171,7 +327,12 @@
             <div class="dev-mb">
                 <div class="dev-fg">
                     <label class="dev-fl">شناسه دستگاه</label>
-                    <input @bind="_form.DeviceId" class="dev-fi dev-fi-ltr" placeholder="مثلاً DEV-001" />
+                    <input value="@_form.DeviceId" class="dev-fi dev-fi-ltr" readonly />
+                    <div class="dev-fh">
+                        @(_editing is null
+                            ? "شماره به‌صورت خودکار بر اساس آخرین دستگاه ساخته می‌شود و قابل تغییر نیست."
+                            : "شناسه دستگاه پس از ایجاد قابل تغییر نیست.")
+                    </div>
                 </div>
                 <div class="dev-fg">
                     <label class="dev-fl">نام نمایشی</label>
@@ -190,6 +351,26 @@
                             <option value="@c.Id">@c.Name (@c.Code)</option>
                         }
                     </select>
+                </div>
+                <div class="dev-fg">
+                    <label class="dev-fl">نوع برد <span class="dev-req">*</span></label>
+                    <select class="dev-fi" @bind="_form.BoardTypeId" @bind:after="ApplyBoardDefaults">
+                        <option value="">انتخاب نوع برد</option>
+                        @foreach (var b in _boards.Where(x => x.IsActive || x.Id == _form.BoardTypeId))
+                        {
+                            <option value="@b.Id">@b.Name</option>
+                        }
+                    </select>
+                    <div class="dev-fh">
+                        @if (_form.BoardTypeId is Guid boardId && _boards.FirstOrDefault(x => x.Id == boardId) is BoardRef selected)
+                        {
+                            <span>تگ سخت‌افزاری: <span class="ltr">@selected.HardwareTag</span> · فایل OTA: <span class="ltr">@selected.StableBin</span></span>
+                        }
+                        else
+                        {
+                            <span>نوع برد، مسیر فریمور و آپدیت‌های این دستگاه را تعیین می‌کند.</span>
+                        }
+                    </div>
                 </div>
                 <div class="dev-row">
                     <div class="dev-fg" style="flex:1">
@@ -215,7 +396,7 @@
             </div>
             <div class="dev-mf">
                 <button class="dev-btn dev-btn-cancel" @onclick="CloseForm">انصراف</button>
-                <button class="dev-btn dev-btn-save" @onclick="Save" disabled="@(_saving || string.IsNullOrWhiteSpace(_form.DeviceId) || string.IsNullOrWhiteSpace(_form.DisplayName) || _form.CenterId == Guid.Empty)">@(_saving ? "..." : "ذخیره")</button>
+                <button class="dev-btn dev-btn-save" @onclick="Save" disabled="@(_saving || string.IsNullOrWhiteSpace(_form.DeviceId) || string.IsNullOrWhiteSpace(_form.DisplayName) || _form.CenterId == Guid.Empty || _form.BoardTypeId is null)">@(_saving ? "..." : "ذخیره")</button>
             </div>
         </div>
     </div>
@@ -252,8 +433,9 @@
             </div>
             <div class="dev-mb">
                 <div class="dev-key-warn">
-                    این کلیدها <b>فقط همین یک بار</b> نمایش داده می‌شوند و روی سرور فقط هش آن‌ها ذخیره است.
-                    هر کلید را همین حالا در تنظیمات دستگاه مربوطه ذخیره کنید؛ بعد از بستن این پنجره راهی برای بازیابی وجود ندارد.
+                    این کلید از روی شمارهٔ دستگاه ساخته می‌شود و همیشه قابل بازیابی است؛ نیازی به یادداشت دستی نیست.
+                    با ثبت، کلید <b>در اولین ارسال بعدیِ دستگاه</b> به‌صورت خودکار روی آن ذخیره و سپس با یک ارسال
+                    تأیید می‌شود. مسیر کامل در صفحهٔ «تأیید دستگاه‌ها» دیده می‌شود.
                 </div>
                 <div class="dev-key-list">
                     @foreach (var k in _issuedKeys)
@@ -290,18 +472,95 @@ else
 @code {
     private List<RawDevice> _devices = new();
     private List<CenterRef> _centers = new();
+    private List<BoardRef> _boards = new();
     private bool _loading = true, _saving, _showForm, _showHelp;
     private RawDevice? _editing;
     private DeviceForm _form = new();
     private RawDevice? _deleteTarget;
+    private Guid? _centerFilter;
+    private string _search = "";
+    private string _statusFilter = "";
 
     private bool _keyBusy;
     private List<IssuedKey> _issuedKeys = new();
     private string _keyCopyState = "";
 
+    private RawDevice? _fwTarget;
+    private bool _fwBusy;
+
+    /// <summary>Set by <c>/devices?center=…</c>, i.e. when arriving from a centre card.</summary>
+    [Microsoft.AspNetCore.Components.SupplyParameterFromQuery(Name = "center")]
+    public Guid? CenterQuery { get; set; }
+
+    /// <summary>Online = the meter reported within the last five minutes (same rule as the cards).</summary>
+    private static bool IsOnline(RawDevice d)
+        => d.LastSeenAt is DateTime seen && DateTime.UtcNow - seen.ToUniversalTime() < TimeSpan.FromMinutes(5);
+
+    private int OnlineCount => _devices.Count(IsOnline);
+
+    /// <summary>Centre + status + free-text filters, combined so any of them can be used alone.</summary>
+    private List<RawDevice> FilteredDevices
+    {
+        get
+        {
+            IEnumerable<RawDevice> query = _devices;
+
+            if (_centerFilter is Guid id)
+                query = query.Where(d => d.CenterId == id);
+
+            if (_statusFilter == "online")
+                query = query.Where(IsOnline);
+            else if (_statusFilter == "offline")
+                query = query.Where(d => !IsOnline(d));
+
+            var term = _search.Trim();
+            if (term.Length > 0)
+            {
+                query = query.Where(d =>
+                    Contains(d.DeviceId, term) ||
+                    Contains(d.DisplayName, term) ||
+                    Contains(d.MacAddress, term) ||
+                    Contains(d.Location, term) ||
+                    Contains(d.CenterName, term));
+            }
+
+            return query.ToList();
+        }
+    }
+
+    private static bool Contains(string? value, string term)
+        => !string.IsNullOrEmpty(value) && value.Contains(term, StringComparison.OrdinalIgnoreCase);
+
+    private void SetStatus(string status)
+    {
+        _statusFilter = status;
+        StateHasChanged();
+    }
+
+    private void ClearSearch()
+    {
+        _search = "";
+        StateHasChanged();
+    }
+
+    private async Task ClearFilters()
+    {
+        _search = "";
+        _statusFilter = "";
+        await SetCenterFilter(null);
+        StateHasChanged();
+    }
+
+    protected override void OnParametersSet()
+    {
+        // A missing query means "all centres"; a present one is applied even before the
+        // lists arrive (the load then keeps or clears it if the centre is not visible).
+        _centerFilter = CenterQuery;
+    }
+
     protected override async Task OnInitializedAsync()
     {
-        if (Auth.IsInRole("Admin")) await Load();
+        if (Auth.HasPermission(PermissionCodes.DeviceView)) await Load();
     }
 
     private async Task Load()
@@ -310,14 +569,103 @@ else
         try
         {
             _centers = await Http.GetFromJsonAsync<List<CenterRef>>("api/v2/centers") ?? new();
+            _boards = await Http.GetFromJsonAsync<List<BoardRef>>("api/v2/board-types") ?? new();
             _devices = await Http.GetFromJsonAsync<List<RawDevice>>("api/v2/devices") ?? new();
             _devices.ForEach(d => d.CenterName = _centers.FirstOrDefault(c => c.Id == d.CenterId)?.Name ?? "");
+
+            // A link can carry a centre the account cannot see; never leave an empty page
+            // without an obvious way out.
+            if (_centerFilter is Guid filter && _centers.All(c => c.Id != filter))
+                _centerFilter = null;
+
+            // Keep the shared context bar in sync with what this page just fetched (no
+            // extra round-trip) so a new/deleted device appears there immediately.
+            Workspace.Prime(
+                _centers.Select(c => new WorkspaceCenter { Id = c.Id, Name = c.Name, Code = c.Code, IsActive = c.IsActive }),
+                _devices.Select(d => new WorkspaceDevice
+                {
+                    Id = d.Id,
+                    DeviceId = d.DeviceId,
+                    DisplayName = d.DisplayName,
+                    CenterId = d.CenterId,
+                    IsActive = d.IsActive,
+                    PhaseCount = d.PhaseCount,
+                    LastSeenAt = d.LastSeenAt
+                }));
         }
         catch { Toast.ShowError("خطا در دریافت اطلاعات"); }
         finally { _loading = false; StateHasChanged(); }
     }
 
-    private void OpenCreate() { _editing = null; _form = new DeviceForm { DeviceId = NextDeviceId(), PhaseCount = 3, MacAddress = "", Location = "" }; _showForm = true; }
+    private async Task SetCenterFilter(Guid? centerId)
+    {
+        if (_centerFilter == centerId) return;
+
+        _centerFilter = centerId;
+        // Choosing a concrete centre also moves the shared chain; "all centres" is only a
+        // list filter, so the bar keeps its current working centre.
+        if (centerId is Guid scoped)
+        {
+            var deviceId = _devices.FirstOrDefault(d => d.CenterId == scoped)?.DeviceId;
+            await Workspace.SyncSelectionAsync(scoped, deviceId);
+        }
+
+        var target = centerId is Guid id
+            ? Nav.GetUriWithQueryParameters("/devices", new Dictionary<string, object?> { ["center"] = id.ToString() })
+            : "/devices";
+        Nav.NavigateTo(target, replace: true);
+        StateHasChanged();
+    }
+
+    /// <summary>Direct jump from a device card to one of its panels, carrying the context.</summary>
+    private string DeviceHref(string path, RawDevice device)
+        => Nav.GetUriWithQueryParameters(path, new Dictionary<string, object?>
+        {
+            ["center"] = device.CenterId.ToString(),
+            ["device"] = device.DeviceId
+        });
+
+    /// <summary>Centre name on a card → the same list filtered to that centre.</summary>
+    private string CenterHref(Guid centerId)
+        => Nav.GetUriWithQueryParameters("/devices", new Dictionary<string, object?>
+        {
+            ["center"] = centerId.ToString()
+        });
+
+    /// <summary>Device management → firmware page, carrying the centre filter.</summary>
+    private string FirmwareHref()
+        => _centerFilter is Guid centerId
+            ? Nav.GetUriWithQueryParameters("/firmware", new Dictionary<string, object?> { ["center"] = centerId.ToString() })
+            : "/firmware";
+
+    private async Task OpenCreate()
+    {
+        _editing = null;
+        // The number is issued by the server (AYSAD-nnn). Ask for the next one first so a
+        // second operator creating a device at the same time is visible; if the preview
+        // cannot be read, fall back to the locally loaded list instead of blocking the form.
+        var deviceId = NextDeviceId();
+        try
+        {
+            var next = await Http.GetFromJsonAsync<NextDeviceIdResponse>("api/v2/devices/next-id");
+            if (next is not null && !string.IsNullOrWhiteSpace(next.DeviceId))
+                deviceId = next.DeviceId;
+        }
+        catch { }
+
+        _form = new DeviceForm { DeviceId = deviceId, PhaseCount = 3, MacAddress = "", Location = "" };
+
+        // Pre-select the first active board so the required field is never empty by accident,
+        // and carry its default phase count into the form.
+        var defaultBoard = _boards.FirstOrDefault(b => b.IsActive);
+        if (defaultBoard is not null)
+        {
+            _form.BoardTypeId = defaultBoard.Id;
+            _form.PhaseCount = defaultBoard.DefaultPhaseCount;
+        }
+
+        _showForm = true;
+    }
     private void OpenEdit(RawDevice d)
     {
         _editing = d;
@@ -325,14 +673,74 @@ else
         {
             DeviceId = d.DeviceId, DisplayName = d.DisplayName,
             MacAddress = d.MacAddress ?? "", CenterId = d.CenterId,
-            Location = d.Location ?? "", IsActive = d.IsActive, PhaseCount = d.PhaseCount
+            Location = d.Location ?? "", IsActive = d.IsActive, PhaseCount = d.PhaseCount,
+            BoardTypeId = d.BoardTypeId
         };
         _showForm = true;
     }
+
+    /// <summary>Choosing a board pre-fills the phase count with that board's default.</summary>
+    private void ApplyBoardDefaults()
+    {
+        if (_form.BoardTypeId is Guid id && _boards.FirstOrDefault(b => b.Id == id) is BoardRef board)
+            _form.PhaseCount = board.DefaultPhaseCount;
+    }
+
     private void CloseForm() { _showForm = false; }
 
     private void ConfirmDelete(RawDevice d) => _deleteTarget = d;
-    private string NextDeviceId() { var m = 0; foreach (var x in _devices) { if (x.DeviceId.StartsWith("DEV-") && int.TryParse(x.DeviceId[4..], out var n) && n > m) m = n; } return $"DEV-{m + 1:D3}"; }
+    private string NextDeviceId()
+    {
+        const string prefix = "AYSAD-";
+        var m = 0;
+        foreach (var x in _devices)
+        {
+            if (x.DeviceId is null || !x.DeviceId.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
+            if (int.TryParse(x.DeviceId[prefix.Length..], out var n) && n > m) m = n;
+        }
+        return $"{prefix}{m + 1:D3}";
+    }
+
+    // ── Firmware OTA ──
+    // The meter has no inbound port, so the command is queued here and travels in the
+    // next ingest publish response. The device card shows the version the hardware
+    // reported; the /firmware page shows the job, previous version and outcome.
+    private async Task ConfirmFirmware()
+    {
+        if (_fwTarget is not RawDevice d || _fwBusy) return;
+        _fwBusy = true;
+        StateHasChanged();
+        try
+        {
+            using var content = new StringContent("{}", System.Text.Encoding.UTF8, "application/json");
+            var resp = await Http.PostAsync($"api/v2/firmware/devices/{d.Id}/update", content);
+            if (resp.IsSuccessStatusCode)
+            {
+                Toast.ShowSuccess($"فرمان به‌روزرسانی برای {d.DeviceId} ثبت شد؛ نتیجه در صفحهٔ فریمور دیده می‌شود");
+                _fwTarget = null;
+            }
+            else
+            {
+                Toast.ShowError(await ApiErrorAsync(resp));
+            }
+        }
+        catch { Toast.ShowError("خطا در ارسال فرمان به‌روزرسانی"); }
+        finally { _fwBusy = false; StateHasChanged(); }
+    }
+
+    private static async Task<string> ApiErrorAsync(HttpResponseMessage resp)
+    {
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+            if (doc.RootElement.TryGetProperty("error", out var err) && err.ValueKind == System.Text.Json.JsonValueKind.String)
+                return err.GetString() ?? "خطا";
+            if (doc.RootElement.TryGetProperty("title", out var title) && title.ValueKind == System.Text.Json.JsonValueKind.String)
+                return title.GetString() ?? "خطا";
+        }
+        catch { }
+        return "خطا در ارتباط با سرور";
+    }
 
     // ── Provisioning keys ──
     // The plaintext key exists only in the response that created it. It is shown once and
@@ -354,9 +762,9 @@ else
                     _issuedKeys = new List<IssuedKey> { new() { DeviceId = ok.DeviceId, ApiKey = ok.ApiKey } };
                     _keyCopyState = "";
                     if (ok.Rotated)
-                        Toast.ShowWarning("کلید قبلی این دستگاه باطل شد؛ کلید جدید در تنظیمات دستگاه ذخیره کنید");
+                        Toast.ShowSuccess("کلید دستگاه به‌روزرسانی شد و در اولین ارسال بعدی روی آن اعمال می‌شود");
                     else
-                        Toast.ShowSuccess("کلید API صادر شد");
+                        Toast.ShowSuccess("کلید صادر شد و در اولین ارسال بعدی روی دستگاه اعمال می‌شود");
                 }
                 await Load();
             }
@@ -385,7 +793,7 @@ else
                 if (_issuedKeys.Count == 0)
                     Toast.ShowInfo("همهٔ دستگاه‌های فعال کلید دارند؛ کلیدی صادر نشد");
                 else
-                    Toast.ShowSuccess($"{_issuedKeys.Count} کلید صادر شد؛ همین حالا ذخیره کنید");
+                    Toast.ShowSuccess($"{_issuedKeys.Count} کلید صادر شد؛ در اولین ارسال هر دستگاه اعمال می‌شود");
                 await Load();
             }
             else
@@ -496,6 +904,18 @@ else
         public string CenterName { get; set; } = "";
         public bool HasApiKey { get; set; }
         public DateTime? ApiKeyIssuedAt { get; set; }
+
+        // Board assignment + the tag the hardware reported (for the mismatch warning).
+        public Guid? BoardTypeId { get; set; }
+        public string BoardName { get; set; } = "";
+        public string BoardCode { get; set; } = "";
+        public string? HardwareTag { get; set; }
+        public bool BoardMismatch { get; set; }
+
+        // Firmware version reported by the meter itself (null = image without reporting).
+        public string? FirmwareVersion { get; set; }
+        public DateTime? FirmwareReportedAt { get; set; }
+        public DateTime? FirmwareUpdatedAt { get; set; }
     }
 
     public class IssuedKey
@@ -517,7 +937,25 @@ else
         public int Count { get; set; }
     }
 
-    public class CenterRef { public Guid Id { get; set; } public string Name { get; set; } = ""; public string Code { get; set; } = ""; }
+    public class CenterRef { public Guid Id { get; set; } public string Name { get; set; } = ""; public string Code { get; set; } = ""; public bool IsActive { get; set; } = true; }
+
+    public class BoardRef
+    {
+        public Guid Id { get; set; }
+        public string Code { get; set; } = "";
+        public string Name { get; set; } = "";
+        public string HardwareTag { get; set; } = "";
+        public string StableBin { get; set; } = "";
+        public int DefaultPhaseCount { get; set; } = 3;
+        public bool IsActive { get; set; } = true;
+    }
+
+    /// <summary>Preview from <c>GET api/v2/devices/next-id</c>; the real number is issued on create.</summary>
+    public class NextDeviceIdResponse
+    {
+        public string DeviceId { get; set; } = "";
+        public string Prefix { get; set; } = "";
+    }
 
     public class DeviceForm
     {
@@ -529,6 +967,7 @@ else
         public string? Location { get; set; }
         public bool IsActive { get; set; } = true;
         public int PhaseCount { get; set; } = 3;
+        public Guid? BoardTypeId { get; set; }
     }
 }
 
@@ -541,7 +980,7 @@ else
 .dev-top-l{display:flex;align-items:center;gap:10px}
 .dev-icon{font-size:24px}
 .dev-title{font-size:18px;font-weight:800;color:var(--text);margin:0}
-.dev-top-r{display:flex;gap:8px}
+.dev-top-r{display:flex;gap:8px;flex-wrap:wrap}
 .dev-btn{display:inline-flex;align-items:center;gap:6px;padding:10px 18px;border-radius:10px;font-size:13px;font-weight:600;border:none;cursor:pointer;transition:all .2s;font-family:var(--font);white-space:nowrap;text-decoration:none}
 .dev-btn:active{transform:scale(.95)}
 .dev-btn-add{background:var(--grad-blue);color:#fff}
@@ -598,6 +1037,32 @@ else
 
 /* Card grid */
 .dev-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(400px,1fr));gap:14px}
+.dev-filters{display:flex;align-items:center;gap:6px;flex-wrap:nowrap;overflow-x:auto;padding-bottom:4px;margin:-8px 0 18px;scrollbar-width:none}
+.dev-filters::-webkit-scrollbar{display:none}
+.dev-filter{display:inline-flex;align-items:center;gap:6px;padding:7px 12px;border-radius:20px;border:1px solid var(--border);background:var(--bg-card);color:var(--text-secondary);font-family:var(--font);font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap;transition:all .2s;flex-shrink:0}
+.dev-filter:hover{border-color:var(--blue-light);color:var(--text)}
+.dev-filter:active{transform:scale(.96)}
+.dev-filter.on{background:var(--blue-bg);border-color:rgba(59,130,246,.35);color:var(--blue)}
+.dev-filter-n{font-size:10px;font-weight:700;min-width:18px;text-align:center;padding:1px 5px;border-radius:10px;background:var(--bg);color:var(--text-secondary)}
+.dev-filter.on .dev-filter-n{background:rgba(59,130,246,.15);color:var(--blue)}
+.dev-tools{display:flex;align-items:center;gap:10px;margin:-10px 0 14px;flex-wrap:wrap}
+.dev-search{position:relative;display:flex;align-items:center;flex:1;min-width:220px;background:var(--bg-card);border:1px solid var(--border);border-radius:10px;transition:border-color .2s,box-shadow .2s}
+.dev-search:focus-within{border-color:var(--blue-light);box-shadow:0 0 0 3px rgba(59,130,246,.1)}
+.dev-search-ico{position:absolute;right:11px;font-size:13px;opacity:.55;pointer-events:none}
+.dev-search-in{width:100%;border:none;outline:none;background:transparent;font-family:var(--font);font-size:13px;color:var(--text);padding:9px 34px 9px 32px;border-radius:10px}
+.dev-search-in::placeholder{color:var(--text-muted);font-size:12px}
+.dev-search-x{position:absolute;left:6px;width:22px;height:22px;border:none;border-radius:6px;background:var(--bg);color:var(--text-secondary);font-size:15px;line-height:1;cursor:pointer}
+.dev-search-x:hover{background:var(--red-bg);color:var(--red)}
+.dev-status{display:flex;align-items:center;gap:4px;flex-shrink:0;background:var(--bg-card);border:1px solid var(--border);border-radius:10px;padding:3px}
+.dev-status-btn{display:inline-flex;align-items:center;gap:5px;padding:6px 10px;border:none;border-radius:8px;background:transparent;color:var(--text-secondary);font-family:var(--font);font-size:11px;font-weight:700;cursor:pointer;white-space:nowrap;transition:all .15s}
+.dev-status-btn:hover{color:var(--text);background:var(--bg)}
+.dev-status-btn.on{background:var(--blue-bg);color:var(--blue)}
+.dev-status-dot{width:6px;height:6px;border-radius:50%;flex-shrink:0}
+.dev-status-dot.on{background:var(--green)}
+.dev-status-dot.off{background:var(--gold)}
+.dev-card-jump{display:flex;align-items:center;gap:4px;flex-wrap:wrap;padding:8px 12px 2px}
+.dev-jump{display:inline-flex;align-items:center;gap:4px;padding:6px 10px;border-radius:8px;font-size:11px;font-weight:700;color:var(--text-secondary);border:1px solid var(--border-light);background:var(--bg-card);transition:all .18s;white-space:nowrap}
+.dev-jump:hover{color:var(--blue);border-color:rgba(59,130,246,.3);background:var(--blue-bg)}
 .dev-card{background:var(--bg-card);border:1px solid var(--border);border-radius:14px;overflow:hidden;transition:all .25s;display:flex;flex-direction:column;position:relative}
 .dev-card:hover{border-color:var(--blue);box-shadow:0 4px 20px rgba(59,130,246,.1);transform:translateY(-2px)}
 .dev-card:active{transform:scale(.97)}
@@ -616,6 +1081,8 @@ else
 .dev-card-il{color:var(--text-secondary);min-width:50px}
 .dev-card-iv{color:var(--text);font-weight:500}
 .dev-card-iv.ltr{direction:ltr}
+.dev-card-link{color:var(--blue);font-weight:600;text-decoration:none;border-bottom:1px dashed rgba(59,130,246,.35);transition:all .15s}
+.dev-card-link:hover{color:var(--blue-dark);border-bottom-style:solid;background:var(--blue-bg)}
 .dev-card-ftr{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 16px;border-top:1px solid var(--border);background:var(--bg-alt)}
 .dev-card-ls{font-size:11px;color:var(--text-muted);direction:ltr}
 .dev-card-ls.dev-ls-ok{color:var(--green)}
@@ -654,6 +1121,10 @@ else
 .dev-fi::placeholder{color:var(--text-muted)}
 .dev-fi-ltr{direction:ltr;text-align:right}
 .dev-fi[disabled]{background:var(--bg);color:var(--text-muted);cursor:not-allowed}
+.dev-fi[readonly]{background:var(--bg);color:var(--text-secondary);cursor:default;border-style:dashed}
+.dev-fh{font-size:11px;color:var(--text-muted);margin-top:5px;line-height:1.7}
+.dev-req{color:var(--red)}
+.dev-badge-mismatch{display:inline-block;margin-inline-start:6px;font-size:10.5px;font-weight:700;padding:2px 7px;border-radius:20px;background:var(--red-bg);color:var(--red)}
 .dev-row{display:flex;gap:12px}
 .dev-tgl{display:inline-flex;align-items:center;gap:10px;cursor:pointer;user-select:none}
 .dev-tgl input{opacity:0;width:0;height:0}
@@ -676,14 +1147,25 @@ else
 @@media(max-width:640px){
     .dev-container{padding:16px 12px}
     .dev-top{flex-direction:column;align-items:stretch;gap:10px}
-    .dev-top-r{justify-content:space-between}
+    /* Four toolbar buttons never fit one phone row; two columns keep every label
+       readable instead of pushing the whole page into a horizontal scroll. */
+    .dev-top-r{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+    .dev-top-r .dev-btn{width:100%;justify-content:center;white-space:normal;text-align:center;padding:9px 10px;line-height:1.5}
     .dev-title{font-size:16px}
-    .dev-grid{grid-template-columns:1fr;gap:10px}
+    .dev-tools{flex-direction:column;align-items:stretch;gap:8px}
+    .dev-search{min-width:0}
+    .dev-search-in{font-size:16px} /* prevents iOS focus zoom */
+    .dev-status{justify-content:space-between;flex-wrap:wrap}
+    .dev-grid{grid-template-columns:minmax(0,1fr);gap:10px}
+    .dev-card{min-width:0}
     .dev-card-body{padding:14px 14px 10px}
-    .dev-card-name{font-size:15px}
+    .dev-card-top{flex-wrap:wrap}
+    .dev-card-name{font-size:15px;overflow-wrap:anywhere}
+    .dev-card-i{flex-wrap:wrap}
+    .dev-card-iv{overflow-wrap:anywhere;min-width:0}
     .dev-card-id{font-size:12px}
     .dev-card-ftr{flex-direction:column;align-items:stretch;gap:6px;padding:8px 14px}
-    .dev-card-acts{justify-content:flex-end}
+    .dev-card-acts{flex-wrap:wrap;justify-content:flex-end}
     .dev-btn{padding:8px 14px;font-size:12px}
     .dev-row{flex-direction:column;gap:0}
     .dev-modal-form,.dev-modal-help{margin:0;border-radius:14px;max-width:100%}

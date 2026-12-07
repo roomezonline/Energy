@@ -39,7 +39,7 @@ public class JwtTokenGenerator : ITokenGenerator
         {
             new(ClaimTypes.NameIdentifier, user.Id.ToString()),
             new(ClaimTypes.Name, user.Username),
-            new(ClaimTypes.Role, user.Role.ToString()),
+            new(ClaimTypes.Role, string.IsNullOrWhiteSpace(user.RoleCode) ? user.Role.ToString() : user.RoleCode!),
             new("centerId", user.CenterId?.ToString() ?? ""),
             new("centerIds", string.Join(",", centerIds)),
             new("regionId", user.RegionId?.ToString() ?? ""),

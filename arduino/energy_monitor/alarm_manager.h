@@ -250,6 +250,11 @@ private:
     bool _seenConnected[3] = {false, false, false};
     unsigned long _bootWaitMs = 30000;
 
+    // Last alarm actually written to NVS (wear guard; see _addIfNew).
+    unsigned long _lastWriteMs = 0;
+    String _lastWriteTitle;
+    String _lastWritePhase;
+
     void _loadCache() {
         for (int i = 0; i < MAX_ALARMS; i++) {
             _slotValid[i] = false;
@@ -265,6 +270,18 @@ private:
             String t = _extractStr(raw, "\"t\":\"");
             String p = _extractStr(raw, "\"p\":\"");
             String s = _extractStr(raw, "\"s\":\"");
+            // Firmware up to 9.9 stored alarm fields with a stray trailing quote
+            // (e.g. `"t":"Low PF\""`), which is invalid JSON and never matched a live
+            // condition. Drop such a slot at boot: the condition is detected again within
+            // a second and rewritten correctly, so no alarm is lost.
+            if (t.endsWith("\"") || p.endsWith("\"") || s.endsWith("\"")) {
+                _slotValid[i] = false;
+                _slotResolved[i] = false;
+                String key = "alarm" + String(i);
+                _prefs.remove(key.c_str());
+                LOGF("[ALARM] Dropped legacy malformed slot %d\n", i);
+                continue;
+            }
             strlcpy(_titleCache[i], t.c_str(), sizeof(_titleCache[i]));
             strlcpy(_phaseCache[i], p.c_str(), sizeof(_phaseCache[i]));
             strlcpy(_severityCache[i], s.c_str(), sizeof(_severityCache[i]));
@@ -369,8 +386,17 @@ private:
         // RAM lookup — no NVS reads
         if (_findUnresolved(title, phase) >= 0) return;
 
-        // Reuse a resolved slot (same title+phase)
-        // RAM lookup — no NVS reads
+        // Wear guard: even if the RAM cache is ever wrong (a parser bug, a corrupted
+        // slot), the same condition must never hammer flash once per second. One write
+        // per title+phase per minute is enough to keep the alarm history correct.
+        if (millis() - _lastWriteMs < 60000UL &&
+            _lastWriteTitle == title && _lastWritePhase == phase) return;
+
+        _lastWriteMs = millis();
+        _lastWriteTitle = title;
+        _lastWritePhase = phase;
+
+        // Reuse a resolved slot (same title+phase). RAM lookup — no NVS reads.
         int reuseIdx = _findResolved(title, phase);
         if (reuseIdx >= 0) {
             String json = _buildAlarmJson(title, message, severity, phase);
@@ -409,19 +435,19 @@ private:
         if (pos < 0) return "";
         pos += key.length();
         if (pos >= (int)json.length()) return "";
-        if (json[pos] == '"') {
-            pos++;
-            String val;
-            val.reserve(32);
-            while (pos < (int)json.length() && json[pos] != '"') {
-                if (json[pos] == '\\' && pos + 1 < (int)json.length()) pos++;
-                val += json[pos++];
-            }
-            return val;
-        }
+
+        // The caller may or may not have consumed the opening quote. Either way, the
+        // value ends at the closing quote. The old version only skipped the quote when
+        // the caller had NOT consumed it; with keys like "\"t\":\"" it fell into the
+        // unquoted branch and returned `Low PF"` (trailing quote included). That made
+        // _findUnresolved() fail on every pass, so the same alarm was re-written to NVS
+        // once per second — thousands of flash writes per day and a full NVS partition.
+        if (json[pos] == '"') pos++;
         String val;
-        val.reserve(16);
-        while (pos < (int)json.length() && json[pos] != ',' && json[pos] != '}') {
+        val.reserve(32);
+        while (pos < (int)json.length() && json[pos] != '"' &&
+               json[pos] != ',' && json[pos] != '}') {
+            if (json[pos] == '\\' && pos + 1 < (int)json.length()) pos++;
             val += json[pos++];
         }
         return val;

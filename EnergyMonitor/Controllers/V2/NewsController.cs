@@ -3,6 +3,7 @@ using EnergyMonitor.Data;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using EnergyMonitor.Domain.Security;
 
 namespace EnergyMonitor.Controllers.V2;
 
@@ -37,6 +38,7 @@ public class NewsController : ControllerBase
         return Ok(item);
     }
 
+    [Authorize(Policy = PermissionCodes.ContentManage)]
     [HttpPost]
     public async Task<IActionResult> Create([FromForm] V2NewsArticleDto dto)
     {
@@ -70,6 +72,7 @@ public class NewsController : ControllerBase
         return Ok(article);
     }
 
+    [Authorize(Policy = PermissionCodes.ContentManage)]
     [HttpPut("{id:guid}")]
     public async Task<IActionResult> Update(Guid id, [FromForm] V2NewsArticleDto dto)
     {
@@ -108,6 +111,7 @@ public class NewsController : ControllerBase
         return Ok(article);
     }
 
+    [Authorize(Policy = PermissionCodes.ContentManage)]
     [HttpDelete("{id:guid}")]
     public async Task<IActionResult> Delete(Guid id)
     {

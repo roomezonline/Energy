@@ -1,0 +1,534 @@
+@page "/board-types"
+@using System.Net.Http.Json
+@using EnergyMonitor.Domain.Security
+@inject HttpClient Http
+@inject AuthService Auth
+@inject ToastService Toast
+
+@if (Auth.HasPermission(PermissionCodes.DeviceView))
+{
+<div class="bt-container">
+    <div class="bt-top">
+        <div class="bt-top-l">
+            <span class="bt-icon">🧩</span>
+            <div>
+                <h2 class="bt-title">انواع برد دستگاه</h2>
+                <div class="bt-sub">هر دستگاه با یک نوع برد ساخته می‌شود و هر نسخهٔ فریمور فقط برای همان برد است.</div>
+            </div>
+        </div>
+        <div class="bt-top-r">
+            <button class="bt-btn bt-btn-help" @onclick="() => _showHelp = true" title="راهنما">❓</button>
+            @if (Auth.HasPermission(PermissionCodes.BoardTypeManage))
+            {
+                <button class="bt-btn bt-btn-add" @onclick="OpenCreate">+ نوع برد جدید</button>
+            }
+        </div>
+    </div>
+
+    @if (_loading)
+    {
+        <div class="bt-loading"><div class="bt-spinner"></div></div>
+    }
+    else if (_items.Count == 0)
+    {
+        <div class="bt-empty">
+            <div class="bt-empty-icon">🧩</div>
+            <div class="bt-empty-t">هنوز نوع بردی تعریف نشده</div>
+            <div class="bt-empty-d">با «+ نوع برد جدید» اولین برد را تعریف کنید. کد، تگ سخت‌افزاری و نام فایل‌های OTA باید با فریمور همان برد یکی باشد.</div>
+        </div>
+    }
+    else
+    {
+        <div class="bt-grid">
+            @foreach (var item in _items)
+            {
+                <div class="bt-card @(item.IsActive ? "bt-card--on" : "bt-card--off")">
+                    <div class="bt-card-bar"></div>
+                    <div class="bt-card-body">
+                        <div class="bt-card-top">
+                            <span class="bt-card-name">@item.Name</span>
+                            <span class="bt-card-badge @(item.IsActive ? "bt-badge-on" : "bt-badge-off")">@(item.IsActive ? "فعال" : "غیرفعال")</span>
+                        </div>
+                        <div class="bt-card-code ltr">@item.Code</div>
+
+                        <div class="bt-card-meta">
+                            <span class="bt-card-meta-lbl">تگ سخت‌افزاری</span>
+                            <span class="bt-card-meta-val ltr">@item.HardwareTag</span>
+                        </div>
+                        <div class="bt-card-meta">
+                            <span class="bt-card-meta-lbl">فایل نسخه</span>
+                            <span class="bt-card-meta-val ltr">@item.VersionFile</span>
+                        </div>
+                        <div class="bt-card-meta">
+                            <span class="bt-card-meta-lbl">فایل پایدار</span>
+                            <span class="bt-card-meta-val ltr">@item.StableBin</span>
+                        </div>
+
+                        <div class="bt-card-stats">
+                            <span class="bt-stat">
+                                <b>@item.DeviceCount</b>
+                                <span>دستگاه</span>
+                            </span>
+                            <span class="bt-stat">
+                                <b class="ltr">@(string.IsNullOrWhiteSpace(item.ActiveVersion) ? "—" : item.ActiveVersion)</b>
+                                <span>نسخهٔ فعال</span>
+                            </span>
+                            <span class="bt-stat">
+                                <b>@item.DefaultPhaseCount</b>
+                                <span>فاز پیش‌فرض</span>
+                            </span>
+                        </div>
+
+                        @if (!string.IsNullOrWhiteSpace(item.Notes))
+                        {
+                            <div class="bt-card-note">@item.Notes</div>
+                        }
+                    </div>
+
+                    @if (Auth.HasPermission(PermissionCodes.BoardTypeManage))
+                    {
+                        <div class="bt-card-acts">
+                            <button class="bt-btn-sm bt-btn-edit" @onclick="() => OpenEdit(item)">ویرایش</button>
+                            <button class="bt-btn-sm bt-btn-del" @onclick="() => ConfirmDelete(item)">حذف</button>
+                        </div>
+                    }
+                </div>
+            }
+        </div>
+    }
+</div>
+
+@* Create / edit modal *@
+@if (_showForm)
+{
+    <div class="bt-overlay" @onclick="CloseForm">
+        <div class="bt-modal" @onclick:stopPropagation>
+            <div class="bt-mh">
+                <span class="bt-mh-t">@(_editing is null ? "نوع برد جدید" : "ویرایش نوع برد")</span>
+                <button class="bt-mh-x" @onclick="CloseForm">&times;</button>
+            </div>
+            <div class="bt-mb">
+                <div class="bt-row">
+                    <div class="bt-fg">
+                        <label class="bt-fl">کد برد <span class="bt-req">*</span></label>
+                        <input class="bt-fi ltr" @bind="_form.Code" disabled="@(_editing is not null)" placeholder="energy_monitor_d1" />
+                        <div class="bt-fh">@(_editing is null
+                            ? "حروف کوچک انگلیسی، رقم و زیرخط. بعد از ایجاد قابل تغییر نیست."
+                            : "کد برد بعد از ایجاد قابل تغییر نیست.")</div>
+                    </div>
+                    <div class="bt-fg">
+                        <label class="bt-fl">نام نمایشی <span class="bt-req">*</span></label>
+                        <input class="bt-fi" @bind="_form.Name" placeholder="Wemos D1 mini ESP32" />
+                    </div>
+                </div>
+
+                <div class="bt-row">
+                    <div class="bt-fg">
+                        <label class="bt-fl">تگ سخت‌افزاری <span class="bt-req">*</span></label>
+                        <input class="bt-fi ltr" @bind="_form.HardwareTag" placeholder="d1mini32" />
+                        <div class="bt-fh">همان مقدار <code>HW_TAG</code> در فریمور؛ سرور با همین تگ، فایل آپلودشده را بررسی می‌کند.</div>
+                    </div>
+                    <div class="bt-fg">
+                        <label class="bt-fl">تعداد فاز پیش‌فرض</label>
+                        <select class="bt-fi" @bind="_form.DefaultPhaseCount">
+                            <option value="1">1 فاز</option>
+                            <option value="3">3 فاز</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div class="bt-row">
+                    <div class="bt-fg">
+                        <label class="bt-fl">نام فایل نسخه <span class="bt-req">*</span></label>
+                        <input class="bt-fi ltr" @bind="_form.VersionFile" placeholder="version_d1.txt" />
+                        <div class="bt-fh">همان <code>OTA_VERSION_URL</code> در فریمور.</div>
+                    </div>
+                    <div class="bt-fg">
+                        <label class="bt-fl">نام فایل پایدار <span class="bt-req">*</span></label>
+                        <input class="bt-fi ltr" @bind="_form.StableBin" placeholder="energy_monitor_d1.ino.bin" />
+                        <div class="bt-fh">همان <code>OTA_FIRMWARE_FILENAME</code> در فریمور؛ باید با <code>.bin</code> تمام شود.</div>
+                    </div>
+                </div>
+
+                <div class="bt-row">
+                    <div class="bt-fg">
+                        <label class="bt-fl">ترتیب نمایش</label>
+                        <input class="bt-fi ltr" type="number" @bind="_form.SortOrder" />
+                    </div>
+                    <div class="bt-fg">
+                        <label class="bt-fl">وضعیت</label>
+                        <label class="bt-tgl">
+                            <input type="checkbox" @bind="_form.IsActive" />
+                            <span class="bt-tgl-sl"></span>
+                            <span class="bt-tgl-lbl">@(_form.IsActive ? "فعال" : "غیرفعال")</span>
+                        </label>
+                    </div>
+                </div>
+
+                <div class="bt-fg">
+                    <label class="bt-fl">توضیح (اختیاری)</label>
+                    <input class="bt-fi" @bind="_form.Notes" placeholder="مثلاً: نسخهٔ برد با ماژول نمایشگر OLED" />
+                </div>
+
+                @if (_editing is not null && !string.IsNullOrWhiteSpace(_editing.ActiveVersion))
+                {
+                    <div class="bt-warn">
+                        این برد نسخهٔ فعال دارد. اگر نام فایل‌های OTA را عوض کنید، مسیر به‌روزرسانی همان لحظه تغییر می‌کند.
+                        <label class="bt-check">
+                            <input type="checkbox" @bind="_form.ConfirmChannelChange" />
+                            <span>تغییر نام فایل‌های OTA را تأیید می‌کنم</span>
+                        </label>
+                    </div>
+                }
+            </div>
+            <div class="bt-mf">
+                <button class="bt-btn bt-btn-cancel" @onclick="CloseForm">انصراف</button>
+                <button class="bt-btn bt-btn-save" @onclick="Save" disabled="@_saving">@(_saving ? "..." : "ذخیره")</button>
+            </div>
+        </div>
+    </div>
+}
+
+@* Delete confirm *@
+@if (_deleteTarget is not null)
+{
+    <div class="bt-overlay" @onclick="() => _deleteTarget = null">
+        <div class="bt-modal bt-modal-sm" @onclick:stopPropagation>
+            <div class="bt-mh">
+                <span class="bt-mh-t bt-mh-t-del">حذف نوع برد</span>
+                <button class="bt-mh-x" @onclick="() => _deleteTarget = null">&times;</button>
+            </div>
+            <div class="bt-mb">
+                <p class="bt-del-msg">آیا از حذف برد <strong>@_deleteTarget.Name</strong> اطمینان دارید؟ اگر دستگاهی یا نسخه‌ای به آن متصل باشد، حذف انجام نمی‌شود.</p>
+            </div>
+            <div class="bt-mf">
+                <button class="bt-btn bt-btn-cancel" @onclick="() => _deleteTarget = null">انصراف</button>
+                <button class="bt-btn bt-btn-danger" @onclick="DeleteAsync" disabled="@_saving">حذف</button>
+            </div>
+        </div>
+    </div>
+}
+
+@* Help *@
+@if (_showHelp)
+{
+    <div class="bt-overlay" @onclick="() => _showHelp = false">
+        <div class="bt-modal" @onclick:stopPropagation>
+            <div class="bt-mh">
+                <span class="bt-mh-t">راهنمای نوع برد</span>
+                <button class="bt-mh-x" @onclick="() => _showHelp = false">&times;</button>
+            </div>
+            <div class="bt-mb bt-help">
+                <p>هر نوع برد سه چیز را به فریمور همان برد گره می‌زند:</p>
+                <ol>
+                    <li><b>تگ سخت‌افزاری</b> — همان <code>HW_TAG</code> که دستگاه در هر ارسال گزارش می‌کند.</li>
+                    <li><b>نام فایل نسخه</b> — همان <code>OTA_VERSION_URL</code> (مثل <code>version_d1.txt</code>).</li>
+                    <li><b>نام فایل پایدار</b> — همان <code>OTA_FIRMWARE_FILENAME</code> (مثل <code>energy_monitor_d1.ino.bin</code>).</li>
+                </ol>
+                <p>هنگام آپلود، برد را انتخاب می‌کنید و سرور بررسی می‌کند که تگ همان برد داخل فایل باشد. بعد از فعال‌سازی، فقط دستگاه‌هایی که همین برد را دارند هدف به‌روزرسانی قرار می‌گیرند.</p>
+                <p class="bt-help-note">اگر تگ گزارش‌شدهٔ دستگاهی با برد انتخابی اختلاف داشته باشد، آپدیت آن دستگاه مسدود می‌شود تا فریمور اشتباه روی برد نرود.</p>
+            </div>
+            <div class="bt-mf">
+                <button class="bt-btn bt-btn-save" @onclick="() => _showHelp = false">فهمیدم</button>
+            </div>
+        </div>
+    </div>
+}
+}
+else
+{
+    <div class="bt-denied">
+        <div class="bt-denied-icon">🔒</div>
+        <h3>دسترسی محدود</h3>
+        <p>شما به این بخش دسترسی ندارید.</p>
+        <a href="/dashboard" class="bt-back-link">← بازگشت به داشبورد</a>
+    </div>
+}
+
+@code {
+    private List<BoardTypeRow> _items = new();
+    private bool _loading = true;
+    private bool _saving;
+    private bool _showForm;
+    private bool _showHelp;
+    private BoardTypeRow? _editing;
+    private BoardTypeRow? _deleteTarget;
+    private BoardTypeForm _form = new();
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (Auth.HasPermission(PermissionCodes.DeviceView)) await Load();
+    }
+
+    private async Task Load()
+    {
+        _loading = true;
+        StateHasChanged();
+        try
+        {
+            _items = await Http.GetFromJsonAsync<List<BoardTypeRow>>("api/v2/board-types") ?? new();
+        }
+        catch
+        {
+            Toast.ShowError("دریافت انواع برد ناموفق بود");
+        }
+        finally
+        {
+            _loading = false;
+            StateHasChanged();
+        }
+    }
+
+    private void OpenCreate()
+    {
+        _editing = null;
+        _form = new BoardTypeForm { DefaultPhaseCount = 3, IsActive = true, SortOrder = _items.Count + 1 };
+        _showForm = true;
+    }
+
+    private void OpenEdit(BoardTypeRow item)
+    {
+        _editing = item;
+        _form = new BoardTypeForm
+        {
+            Code = item.Code,
+            Name = item.Name,
+            HardwareTag = item.HardwareTag,
+            VersionFile = item.VersionFile,
+            StableBin = item.StableBin,
+            DefaultPhaseCount = item.DefaultPhaseCount,
+            IsActive = item.IsActive,
+            SortOrder = item.SortOrder,
+            Notes = item.Notes,
+            ConfirmChannelChange = false
+        };
+        _showForm = true;
+    }
+
+    private void CloseForm()
+    {
+        if (_saving) return;
+        _showForm = false;
+    }
+
+    private void ConfirmDelete(BoardTypeRow item) => _deleteTarget = item;
+
+    private async Task Save()
+    {
+        if (_saving) return;
+
+        if (string.IsNullOrWhiteSpace(_form.Code) || string.IsNullOrWhiteSpace(_form.Name) ||
+            string.IsNullOrWhiteSpace(_form.HardwareTag) || string.IsNullOrWhiteSpace(_form.VersionFile) ||
+            string.IsNullOrWhiteSpace(_form.StableBin))
+        {
+            Toast.ShowWarning("کد، نام، تگ و نام فایل‌ها الزامی هستند");
+            return;
+        }
+
+        _saving = true;
+        StateHasChanged();
+        try
+        {
+            HttpResponseMessage resp = _editing is null
+                ? await Http.PostAsJsonAsync("api/v2/board-types", _form)
+                : await Http.PutAsJsonAsync($"api/v2/board-types/{_editing.Id}", _form);
+
+            if (resp.IsSuccessStatusCode)
+            {
+                _showForm = false;
+                Toast.ShowSuccess(_editing is null ? "نوع برد ایجاد شد" : "نوع برد ویرایش شد");
+                await Load();
+            }
+            else
+            {
+                Toast.ShowError(await ReadError(resp));
+            }
+        }
+        catch
+        {
+            Toast.ShowError("خطا در ارتباط با سرور");
+        }
+        finally
+        {
+            _saving = false;
+            StateHasChanged();
+        }
+    }
+
+    private async Task DeleteAsync()
+    {
+        if (_deleteTarget is null || _saving) return;
+        _saving = true;
+        StateHasChanged();
+        try
+        {
+            var resp = await Http.DeleteAsync($"api/v2/board-types/{_deleteTarget.Id}");
+            if (resp.IsSuccessStatusCode)
+            {
+                _deleteTarget = null;
+                Toast.ShowSuccess("نوع برد حذف شد");
+                await Load();
+            }
+            else
+            {
+                Toast.ShowError(await ReadError(resp));
+            }
+        }
+        catch
+        {
+            Toast.ShowError("خطا در حذف نوع برد");
+        }
+        finally
+        {
+            _saving = false;
+            StateHasChanged();
+        }
+    }
+
+    private static async Task<string> ReadError(HttpResponseMessage resp)
+    {
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+            if (doc.RootElement.TryGetProperty("error", out var e) && e.ValueKind == System.Text.Json.JsonValueKind.String)
+                return e.GetString() ?? "خطا";
+            if (doc.RootElement.TryGetProperty("title", out var t) && t.ValueKind == System.Text.Json.JsonValueKind.String)
+                return t.GetString() ?? "خطا";
+        }
+        catch { }
+        return "خطا در ارتباط با سرور";
+    }
+
+    public class BoardTypeRow
+    {
+        public Guid Id { get; set; }
+        public string Code { get; set; } = "";
+        public string Name { get; set; } = "";
+        public string HardwareTag { get; set; } = "";
+        public string VersionFile { get; set; } = "";
+        public string StableBin { get; set; } = "";
+        public int DefaultPhaseCount { get; set; } = 3;
+        public bool IsActive { get; set; } = true;
+        public int SortOrder { get; set; }
+        public string? Notes { get; set; }
+        public int DeviceCount { get; set; }
+        public string? ActiveVersion { get; set; }
+    }
+
+    public class BoardTypeForm
+    {
+        public string Code { get; set; } = "";
+        public string Name { get; set; } = "";
+        public string HardwareTag { get; set; } = "";
+        public string VersionFile { get; set; } = "";
+        public string StableBin { get; set; } = "";
+        public int DefaultPhaseCount { get; set; } = 3;
+        public bool IsActive { get; set; } = true;
+        public int SortOrder { get; set; }
+        public string? Notes { get; set; }
+        public bool ConfirmChannelChange { get; set; }
+    }
+}
+
+<style>
+.bt-container{max-width:1200px;margin:0 auto;padding:24px 16px}
+.bt-top{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:24px;flex-wrap:wrap}
+.bt-top-l{display:flex;align-items:center;gap:10px}
+.bt-icon{font-size:24px}
+.bt-title{font-size:18px;font-weight:800;color:var(--text);margin:0}
+.bt-sub{font-size:12px;color:var(--text-secondary);margin-top:3px}
+.bt-top-r{display:flex;gap:8px;flex-wrap:wrap}
+.bt-btn{display:inline-flex;align-items:center;gap:6px;padding:10px 18px;border-radius:10px;font-size:13px;font-weight:600;border:none;cursor:pointer;transition:all .2s;font-family:var(--font);white-space:nowrap;text-decoration:none}
+.bt-btn:active{transform:scale(.95)}
+.bt-btn-add{background:var(--grad-blue);color:#fff}
+.bt-btn-add:hover{box-shadow:var(--shadow-blue);transform:translateY(-1px)}
+.bt-btn-help{background:var(--bg);color:var(--text-secondary);border:1px solid var(--border);padding:10px 12px}
+.bt-btn-help:hover{background:var(--bg-alt);color:var(--text)}
+.bt-btn-cancel{background:var(--bg);color:var(--text-secondary);border:1px solid var(--border)}
+.bt-btn-cancel:hover{background:var(--bg-alt)}
+.bt-btn-save{background:var(--grad-blue);color:#fff}
+.bt-btn-save:hover{box-shadow:var(--shadow-blue);transform:translateY(-1px)}
+.bt-btn-save:disabled{opacity:.5;cursor:not-allowed;transform:none;box-shadow:none}
+.bt-btn-danger{background:var(--red);color:#fff}
+.bt-btn-danger:hover{box-shadow:var(--shadow-red);transform:translateY(-1px)}
+.bt-btn-sm{padding:6px 14px;border-radius:8px;font-size:12px;font-weight:600;border:none;cursor:pointer;transition:all .2s;font-family:var(--font)}
+.bt-btn-sm:active{transform:scale(.93)}
+.bt-btn-edit{background:var(--blue-bg);color:var(--blue)}
+.bt-btn-edit:hover{background:var(--blue);color:#fff}
+.bt-btn-del{background:var(--red-bg);color:var(--red)}
+.bt-btn-del:hover{background:var(--red);color:#fff}
+
+.bt-loading{text-align:center;padding:80px 20px}
+.bt-spinner{width:36px;height:36px;border:3px solid var(--border);border-top-color:var(--blue);border-radius:50%;animation:bt-spin .7s linear infinite;margin:0 auto}
+@@keyframes bt-spin{to{transform:rotate(360deg)}}
+
+.bt-empty{text-align:center;padding:60px 20px}
+.bt-empty-icon{font-size:48px;margin-bottom:12px;opacity:.4}
+.bt-empty-t{font-size:16px;font-weight:700;color:var(--text);margin-bottom:6px}
+.bt-empty-d{font-size:13px;color:var(--text-secondary);max-width:560px;margin:0 auto;line-height:1.9}
+
+.bt-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(360px,1fr));gap:14px}
+.bt-card{background:var(--bg-card);border:1px solid var(--border);border-radius:14px;overflow:hidden;display:flex;flex-direction:column;transition:all .2s}
+.bt-card:hover{box-shadow:var(--shadow);transform:translateY(-2px)}
+.bt-card-bar{height:4px;background:var(--border)}
+.bt-card--on .bt-card-bar{background:var(--grad-blue)}
+.bt-card--off{opacity:.72}
+.bt-card-body{padding:16px;flex:1}
+.bt-card-top{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px}
+.bt-card-name{font-size:15px;font-weight:800;color:var(--text)}
+.bt-card-badge{font-size:11px;font-weight:700;padding:3px 9px;border-radius:20px;white-space:nowrap}
+.bt-badge-on{background:var(--green-bg);color:var(--green)}
+.bt-badge-off{background:var(--red-bg);color:var(--red)}
+.bt-card-code{font-size:12px;color:var(--blue);font-weight:700;margin-bottom:12px}
+.bt-card-meta{display:flex;justify-content:space-between;gap:10px;padding:5px 0;border-bottom:1px dashed var(--border);font-size:12px}
+.bt-card-meta:last-of-type{border-bottom:none}
+.bt-card-meta-lbl{color:var(--text-muted)}
+.bt-card-meta-val{color:var(--text-secondary);font-weight:600;word-break:break-all;text-align:left}
+.bt-card-stats{display:flex;gap:8px;margin-top:12px}
+.bt-stat{flex:1;background:var(--bg-alt);border:1px solid var(--border);border-radius:10px;padding:8px 6px;text-align:center;display:flex;flex-direction:column;gap:2px}
+.bt-stat b{font-size:13px;color:var(--text)}
+.bt-stat span{font-size:10.5px;color:var(--text-muted)}
+.bt-card-note{margin-top:10px;font-size:11.5px;color:var(--text-secondary);background:var(--bg-alt);border-radius:8px;padding:7px 9px;line-height:1.7}
+.bt-card-acts{display:flex;gap:8px;padding:10px 16px;border-top:1px solid var(--border);background:var(--bg-alt)}
+
+.bt-overlay{position:fixed;inset:0;background:rgba(15,23,42,.55);backdrop-filter:blur(2px);display:flex;align-items:center;justify-content:center;z-index:1000;padding:16px}
+.bt-modal{background:var(--bg-card);border-radius:16px;width:100%;max-width:720px;max-height:92vh;overflow:auto;box-shadow:var(--shadow-lg);animation:bt-pop .18s ease-out}
+.bt-modal-sm{max-width:440px}
+@@keyframes bt-pop{from{opacity:0;transform:scale(.96)}to{opacity:1;transform:scale(1)}}
+.bt-mh{display:flex;align-items:center;justify-content:space-between;padding:16px 20px;border-bottom:1px solid var(--border)}
+.bt-mh-t{font-size:15px;font-weight:800;color:var(--text)}
+.bt-mh-t-del{color:var(--red)}
+.bt-mh-x{background:none;border:none;font-size:22px;color:var(--text-muted);cursor:pointer;line-height:1}
+.bt-mh-x:hover{color:var(--red)}
+.bt-mb{padding:18px 20px;display:flex;flex-direction:column;gap:14px}
+.bt-row{display:flex;gap:12px;flex-wrap:wrap}
+.bt-row .bt-fg{flex:1;min-width:200px}
+.bt-fg{display:flex;flex-direction:column;gap:6px}
+.bt-fl{font-size:12px;font-weight:700;color:var(--text-secondary)}
+.bt-req{color:var(--red)}
+.bt-fi{padding:9px 12px;border:1px solid var(--border);border-radius:9px;font-family:var(--font);font-size:13px;color:var(--text);background:var(--bg);outline:none;transition:border-color .2s}
+.bt-fi:focus{border-color:var(--blue)}
+.bt-fi:disabled{opacity:.65;cursor:not-allowed}
+.bt-fh{font-size:10.5px;color:var(--text-muted);line-height:1.7}
+.bt-fh code,.bt-help code{background:var(--bg-alt);padding:1px 5px;border-radius:4px;font-size:10.5px}
+.bt-tgl{display:flex;align-items:center;gap:9px;cursor:pointer;font-size:12.5px;color:var(--text-secondary);padding:7px 0}
+.bt-tgl input{display:none}
+.bt-tgl-sl{width:38px;height:20px;border-radius:20px;background:var(--border);position:relative;transition:background .2s;flex-shrink:0}
+.bt-tgl-sl::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff;transition:transform .2s}
+.bt-tgl input:checked+.bt-tgl-sl{background:var(--green)}
+.bt-tgl input:checked+.bt-tgl-sl::after{transform:translateX(18px)}
+.bt-warn{background:#fff7e6;border:1px solid #ffd591;color:#8a5a00;border-radius:10px;padding:10px 12px;font-size:12px;line-height:1.8}
+.bt-check{display:flex;align-items:center;gap:7px;margin-top:8px;font-weight:700;cursor:pointer}
+.bt-mf{display:flex;justify-content:flex-end;gap:8px;padding:14px 20px;border-top:1px solid var(--border);background:var(--bg-alt)}
+.bt-del-msg{font-size:13px;color:var(--text-secondary);line-height:1.9;margin:0}
+.bt-help{font-size:12.5px;color:var(--text-secondary);line-height:2}
+.bt-help ol{margin:0;padding-inline-start:20px}
+.bt-help p{margin:0}
+.bt-help-note{background:var(--blue-bg);border-radius:8px;padding:8px 10px;color:var(--blue-dark)}
+.bt-denied{text-align:center;padding:80px 20px}
+.bt-denied-icon{font-size:44px;margin-bottom:10px;opacity:.5}
+.bt-denied h3{font-size:16px;color:var(--text);margin:0 0 6px}
+.bt-denied p{font-size:13px;color:var(--text-secondary);margin:0 0 14px}
+.bt-back-link{font-size:13px;color:var(--blue);text-decoration:none;font-weight:700}
+@@media(max-width:640px){.bt-grid{grid-template-columns:1fr}.bt-row{flex-direction:column}.bt-card-stats{flex-wrap:wrap}}
+</style>

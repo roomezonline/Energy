@@ -33,7 +33,17 @@ public class AuthService
 
             await _storage.SetTokenAsync(json.Token);
             _http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", json.Token);
-            CurrentUser = new UserInfo { UserId = json.UserId, Username = json.Username, FullName = json.FullName, Role = json.Role, CenterId = json.CenterId, CenterIds = json.CenterIds };
+            CurrentUser = new UserInfo
+            {
+                UserId = json.UserId,
+                Username = json.Username,
+                FullName = json.FullName,
+                Role = json.Role,
+                RoleName = json.RoleName,
+                CenterId = json.CenterId,
+                CenterIds = json.CenterIds,
+                Permissions = json.Permissions
+            };
             StateChanged?.Invoke();
             return true;
         }
@@ -53,17 +63,22 @@ public class AuthService
         try
         {
             var me = await _http.GetFromJsonAsync<JsonElement>("api/v2/auth/me");
-            CurrentUser = new UserInfo
+            var info = new UserInfo
             {
                 UserId = me.GetProperty("id").GetGuid(),
                 Username = me.GetProperty("username").GetString() ?? "",
                 FullName = me.TryGetProperty("fullName", out var fn) ? fn.GetString() ?? "" : "",
                 Role = me.GetProperty("role").GetString() ?? "",
             };
+            if (me.TryGetProperty("roleName", out var rn)) info.RoleName = rn.GetString() ?? info.Role;
             if (me.TryGetProperty("centerId", out var cid) && cid.ValueKind == JsonValueKind.String)
-                CurrentUser.CenterId = cid.GetGuid();
+                info.CenterId = cid.GetGuid();
             if (me.TryGetProperty("centerIds", out var cids) && cids.ValueKind == JsonValueKind.Array)
-                CurrentUser.CenterIds = JsonSerializer.Deserialize<List<Guid>>(cids.GetRawText()) ?? new();
+                info.CenterIds = JsonSerializer.Deserialize<List<Guid>>(cids.GetRawText()) ?? new();
+            if (me.TryGetProperty("permissions", out var perms) && perms.ValueKind == JsonValueKind.Array)
+                info.Permissions = JsonSerializer.Deserialize<List<string>>(perms.GetRawText()) ?? new();
+
+            CurrentUser = info;
             StateChanged?.Invoke();
         }
         catch
@@ -87,6 +102,20 @@ public class AuthService
         if (CurrentUser.Role.Equals("SuperAdmin", StringComparison.OrdinalIgnoreCase)) return true;
         return CurrentUser.Role.Equals(role, StringComparison.OrdinalIgnoreCase);
     }
+
+    /// <summary>
+    /// UI-side permission check. The server enforces the same codes independently; this
+    /// only decides what to *show*. SuperAdmin always passes, so the owner of the system
+    /// can never lock itself out of a page.
+    /// </summary>
+    public bool HasPermission(string permission)
+    {
+        if (CurrentUser is null) return false;
+        if (CurrentUser.Role.Equals("SuperAdmin", StringComparison.OrdinalIgnoreCase)) return true;
+        return CurrentUser.Permissions.Contains(permission, StringComparer.OrdinalIgnoreCase);
+    }
+
+    public bool HasAny(params string[] permissions) => permissions.Any(HasPermission);
 }
 
 public class UserInfo
@@ -94,9 +123,13 @@ public class UserInfo
     public Guid UserId { get; set; }
     public string Username { get; set; } = "";
     public string FullName { get; set; } = "";
+    /// <summary>Role code (e.g. "Admin", "Technician").</summary>
     public string Role { get; set; } = "";
+    /// <summary>Persian display name of the role.</summary>
+    public string RoleName { get; set; } = "";
     public Guid? CenterId { get; set; }
     public List<Guid> CenterIds { get; set; } = new();
+    public List<string> Permissions { get; set; } = new();
 }
 
 public class LoginResponse
@@ -106,6 +139,8 @@ public class LoginResponse
     public string Username { get; set; } = "";
     public string FullName { get; set; } = "";
     public string Role { get; set; } = "";
+    public string RoleName { get; set; } = "";
     public Guid? CenterId { get; set; }
     public List<Guid> CenterIds { get; set; } = new();
+    public List<string> Permissions { get; set; } = new();
 }

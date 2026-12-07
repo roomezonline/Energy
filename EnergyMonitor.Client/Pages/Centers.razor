@@ -1,12 +1,14 @@
 @page "/centers"
 @using System.Net.Http.Json
+@using EnergyMonitor.Domain.Security
 @inject HttpClient Http
 @inject NavigationManager Nav
 @inject IJSRuntime JS
 @inject AuthService Auth
 @inject ToastService Toast
+@inject WorkspaceService Workspace
 
-@if (Auth.IsInRole("Admin"))
+@if (Auth.HasPermission(PermissionCodes.CenterManage))
 {
 <div class="cnt-container">
     <div class="cnt-top">
@@ -16,7 +18,10 @@
         </div>
         <div class="cnt-top-r">
             <button class="cnt-btn cnt-btn-help" @onclick="() => _showHelp = true" title="راهنما">❓</button>
-            <button class="cnt-btn cnt-btn-add" @onclick="OpenCreate">+ مرکز جدید</button>
+            @if (Auth.IsInRole("SuperAdmin"))
+            {
+                <button class="cnt-btn cnt-btn-add" @onclick="OpenCreate">+ مرکز جدید</button>
+            }
         </div>
     </div>
 
@@ -32,6 +37,22 @@
         </div>
     }
 
+    @if (!_loading && _centers.Count > 0)
+    {
+        <div class="cnt-tools">
+            <div class="cnt-search">
+                <span class="cnt-search-ico">🔍</span>
+                <input class="cnt-search-in" type="search" placeholder="جستجوی نام، کد یا شهر مرکز…"
+                       @bind="_search" @bind:event="oninput" />
+                @if (_search.Length > 0)
+                {
+                    <button type="button" class="cnt-search-x" @onclick="ClearSearch" title="پاک کردن جستجو">×</button>
+                }
+            </div>
+            <span class="cnt-tools-n">@FilteredCenters.Count از @_centers.Count مرکز</span>
+        </div>
+    }
+
     @if (_loading)
     {
         <div class="cnt-loading"><div class="cnt-spinner"></div></div>
@@ -44,10 +65,19 @@
             <div class="cnt-empty-d">روی «+ مرکز جدید» کلیک کنید تا اولین مرکز را ایجاد کنید.</div>
         </div>
     }
+    else if (_centers.Count > 0 && FilteredCenters.Count == 0)
+    {
+        <div class="cnt-empty">
+            <div class="cnt-empty-icon">🔎</div>
+            <div class="cnt-empty-t">مرکزی با این عبارت پیدا نشد</div>
+            <div class="cnt-empty-d">نام، کد یا شهر دیگری را جستجو کنید.</div>
+            <button class="cnt-btn cnt-btn-add" @onclick="ClearSearch">پاک کردن جستجو</button>
+        </div>
+    }
     else
     {
         <div class="cnt-grid">
-            @foreach (var c in _centers)
+            @foreach (var c in FilteredCenters)
             {
                 <div class="cnt-card @(c.IsActive ? "cnt-card--on" : "cnt-card--off")">
                     <div class="cnt-card-bar"></div>
@@ -61,10 +91,26 @@
                             <span class="cnt-card-meta-lbl">شهر:</span>
                             <span class="cnt-card-meta-val">@(c.CityName ?? "---")</span>
                         </div>
+                        @if (Auth.HasPermission(PermissionCodes.DeviceView))
+                        {
+                            <div class="cnt-card-meta">
+                                <span class="cnt-card-meta-lbl">دستگاه‌ها:</span>
+                                <span class="cnt-card-meta-val">@DeviceCount(c.Id)</span>
+                            </div>
+                        }
                     </div>
                     <div class="cnt-card-acts">
+                        @if (Auth.HasPermission(PermissionCodes.DeviceView))
+                        {
+                            <a class="cnt-btn-sm cnt-btn-link" href="@DevicesHref(c)">
+                                📟 دستگاه‌های مرکز
+                            </a>
+                        }
                         <button class="cnt-btn-sm cnt-btn-edit" @onclick="() => OpenEdit(c)">ویرایش</button>
-                        <button class="cnt-btn-sm cnt-btn-del" @onclick="() => ConfirmDelete(c)">حذف</button>
+                        @if (Auth.IsInRole("SuperAdmin"))
+                        {
+                            <button class="cnt-btn-sm cnt-btn-del" @onclick="() => ConfirmDelete(c)">حذف</button>
+                        }
                     </div>
                 </div>
             }
@@ -178,10 +224,34 @@ else
     private Guid _editingId;
     private CenterForm _form = new();
     private CenterItem? _deleteTarget;
+    private string _search = "";
+
+    private List<CenterItem> FilteredCenters
+    {
+        get
+        {
+            var term = _search.Trim();
+            if (term.Length == 0) return _centers;
+
+            return _centers.Where(c =>
+                Contains(c.Name, term) ||
+                Contains(c.Code, term) ||
+                Contains(c.CityName, term)).ToList();
+        }
+    }
+
+    private static bool Contains(string? value, string term)
+        => !string.IsNullOrEmpty(value) && value.Contains(term, StringComparison.OrdinalIgnoreCase);
+
+    private void ClearSearch()
+    {
+        _search = "";
+        StateHasChanged();
+    }
 
     protected override async Task OnInitializedAsync()
     {
-        if (Auth.IsInRole("Admin")) await Load();
+        if (Auth.HasPermission(PermissionCodes.CenterManage)) await Load();
     }
 
     private async Task Load()
@@ -200,12 +270,25 @@ else
                 c.CityName = city?.Name ?? "---";
             }
             _centers = raw;
+
+            // Device counts for the "open this centre's devices" link. Cached by the
+            // workspace service, so this is usually a no-op after the first page.
+            await Workspace.EnsureLoadedAsync();
         }
         catch { Toast.ShowError("خطا در دریافت اطلاعات"); }
         finally { _loading = false; StateHasChanged(); }
     }
 
     private void OpenCreate() { _editingId = Guid.Empty; _form = new CenterForm { CityId = null, Code = NextCenterCode() }; _showModal = true; }
+
+    private int DeviceCount(Guid centerId) => Workspace.Devices.Count(d => d.CenterId == centerId);
+
+    /// <summary>Visual relationship: centre card → the devices installed there.</summary>
+    private string DevicesHref(CenterItem center)
+        => Nav.GetUriWithQueryParameters("/devices", new Dictionary<string, object?>
+        {
+            ["center"] = center.Id.ToString()
+        });
     private void OpenEdit(CenterItem c)
     {
         _editingId = c.Id;
@@ -270,6 +353,15 @@ else
 .cnt-icon{font-size:24px}
 .cnt-title{font-size:18px;font-weight:800;color:var(--text);margin:0}
 .cnt-top-r{display:flex;gap:8px}
+.cnt-tools{display:flex;align-items:center;gap:10px;margin:-8px 0 16px;flex-wrap:wrap}
+.cnt-search{position:relative;display:flex;align-items:center;flex:1;min-width:220px;background:var(--bg-card);border:1px solid var(--border);border-radius:10px;transition:border-color .2s,box-shadow .2s}
+.cnt-search:focus-within{border-color:var(--blue-light);box-shadow:0 0 0 3px rgba(59,130,246,.1)}
+.cnt-search-ico{position:absolute;right:11px;font-size:13px;opacity:.55;pointer-events:none}
+.cnt-search-in{width:100%;border:none;outline:none;background:transparent;font-family:var(--font);font-size:13px;color:var(--text);padding:9px 34px 9px 32px;border-radius:10px}
+.cnt-search-in::placeholder{color:var(--text-muted);font-size:12px}
+.cnt-search-x{position:absolute;left:6px;width:22px;height:22px;border:none;border-radius:6px;background:var(--bg);color:var(--text-secondary);font-size:15px;line-height:1;cursor:pointer}
+.cnt-search-x:hover{background:var(--red-bg);color:var(--red)}
+.cnt-tools-n{font-size:11px;font-weight:700;color:var(--text-muted);white-space:nowrap}
 .cnt-btn{display:inline-flex;align-items:center;gap:6px;padding:10px 18px;border-radius:10px;font-size:13px;font-weight:600;border:none;cursor:pointer;transition:all .2s;font-family:var(--font);white-space:nowrap;text-decoration:none}
 .cnt-btn:active{transform:scale(.95)}
 .cnt-btn-add{background:var(--grad-blue);color:#fff}
@@ -287,6 +379,8 @@ else
 .cnt-btn-sm:active{transform:scale(.93)}
 .cnt-btn-edit{background:var(--blue-bg);color:var(--blue)}
 .cnt-btn-edit:hover{background:var(--blue);color:#fff}
+.cnt-btn-link{display:inline-flex;align-items:center;gap:4px;background:rgba(16,185,129,.1);color:var(--green-dark);text-decoration:none;margin-left:auto}
+.cnt-btn-link:hover{background:var(--green);color:#fff}
 .cnt-btn-del{background:var(--red-bg);color:var(--red)}
 .cnt-btn-del:hover{background:var(--red);color:#fff}
 

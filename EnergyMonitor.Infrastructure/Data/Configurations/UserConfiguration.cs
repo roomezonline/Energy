@@ -13,6 +13,12 @@ public class UserConfiguration : IEntityTypeConfiguration<User>
         builder.HasIndex(x => x.Username).IsUnique();
         builder.Property(x => x.PasswordHash).HasMaxLength(500).IsRequired();
         builder.Property(x => x.Role).HasConversion<string>().HasMaxLength(20);
+        builder.Property(x => x.RoleCode).HasMaxLength(64);
+        builder.HasOne(x => x.RoleDefinition)
+               .WithMany()
+               .HasForeignKey(x => x.RoleCode)
+               .HasPrincipalKey(r => r.Code)
+               .OnDelete(DeleteBehavior.Restrict);
         builder.HasOne(x => x.Region).WithMany().HasForeignKey(x => x.RegionId);
     }
 }

@@ -1,4 +1,5 @@
 @inherits LayoutComponentBase
+@using EnergyMonitor.Domain.Security
 @inject NavigationManager Nav
 @inject AuthService Auth
 @inject IJSRuntime JS
@@ -17,7 +18,7 @@
         {
             <div class="sidebar-user">
                 <span class="user-name">@Auth.CurrentUser!.Username</span>
-                <span class="user-role">@Auth.CurrentUser.Role</span>
+                <span class="user-role">@(string.IsNullOrEmpty(Auth.CurrentUser.RoleName) ? Auth.CurrentUser.Role : Auth.CurrentUser.RoleName)</span>
             </div>
         }
         <nav class="sidebar-nav">
@@ -25,55 +26,48 @@
                 <span class="nav-icon">🏠</span>
                 <span class="nav-text">داشبورد اصلی</span>
             </a>
-            @if (Auth.IsInRole("Admin"))
+            @foreach (var cat in _categories)
             {
-                @foreach (var cat in _categories)
-                {
-                    var anyActive = cat.Paths.Any(p => Nav.Uri.Contains(p));
-                    var isOpen = _openCategories.Contains(cat.Key);
-                    <button class="nav-cat @(anyActive ? "nav-cat--active" : "")" @onclick="() => ToggleCategory(cat.Key)" type="button">
-                        <span class="nav-cat-icon">@cat.Icon</span>
-                        <span class="nav-cat-text">@cat.Label</span>
-                        <span class="nav-cat-chevron @(isOpen ? "nav-cat-chevron--open" : "")">◀</span>
-                    </button>
-                    <div class="nav-sub @(isOpen ? "nav-sub--open" : "")">
-                        @foreach (var link in cat.Links)
-                        {
-                            <a href="@link.Href" class="nav-item nav-sub-item @(IsActive(link.Href) ? "active" : "")">
-                                <span class="nav-icon">@link.Icon</span><span class="nav-text">@link.Text</span>
-                            </a>
-                        }
-                    </div>
-                }
-
-                @if (Auth.CurrentUser?.Role == "SuperAdmin")
-                {
-                    var sysCat = _sysCategory;
-                    var sysActive = sysCat.Paths.Any(p => Nav.Uri.Contains(p));
-                    var sysOpen = _openCategories.Contains(sysCat.Key);
-                    <button class="nav-cat @(sysActive ? "nav-cat--active" : "")" @onclick="() => ToggleCategory(sysCat.Key)" type="button">
-                        <span class="nav-cat-icon">@sysCat.Icon</span>
-                        <span class="nav-cat-text">@sysCat.Label</span>
-                        <span class="nav-cat-chevron @(sysOpen ? "nav-cat-chevron--open" : "")">◀</span>
-                    </button>
-                    <div class="nav-sub @(sysOpen ? "nav-sub--open" : "")">
-                        @foreach (var link in sysCat.Links)
-                        {
-                            <a href="@link.Href" class="nav-item nav-sub-item @(IsActive(link.Href) ? "active" : "")">
-                                <span class="nav-icon">@link.Icon</span><span class="nav-text">@link.Text</span>
-                            </a>
-                        }
-                    </div>
-                }
+                var links = VisibleLinks(cat);
+                if (links.Length == 0) continue;
+                var anyActive = links.Any(l => IsActive(l.Href));
+                var isOpen = _openCategories.Contains(cat.Key);
+                <button class="nav-cat @(anyActive ? "nav-cat--active" : "")" @onclick="() => ToggleCategory(cat.Key)" type="button">
+                    <span class="nav-cat-icon">@cat.Icon</span>
+                    <span class="nav-cat-text">@cat.Label</span>
+                    <span class="nav-cat-chevron @(isOpen ? "nav-cat-chevron--open" : "")">◀</span>
+                </button>
+                <div class="nav-sub @(isOpen ? "nav-sub--open" : "")">
+                    @foreach (var link in links)
+                    {
+                        <a href="@link.Href" class="nav-item nav-sub-item @(IsActive(link.Href) ? "active" : "")">
+                            <span class="nav-icon">@link.Icon</span><span class="nav-text">@link.Text</span>
+                        </a>
+                    }
+                </div>
             }
-            else if (Auth.IsLoggedIn)
+
+            @{
+                var sysLinks = VisibleLinks(_sysCategory);
+            }
+            @if (sysLinks.Length > 0)
             {
-                <a href="/centers" class="nav-item @(IsActive("/centers") ? "active" : "")">
-                    <span class="nav-icon">🏢</span><span class="nav-text">مراکز</span>
-                </a>
-                <a href="/billing" class="nav-item @(IsActive("/billing") ? "active" : "")">
-                    <span class="nav-icon">🧾</span><span class="nav-text">صورتحساب</span>
-                </a>
+                var sysCat = _sysCategory;
+                var sysActive = sysLinks.Any(l => IsActive(l.Href));
+                var sysOpen = _openCategories.Contains(sysCat.Key);
+                <button class="nav-cat @(sysActive ? "nav-cat--active" : "")" @onclick="() => ToggleCategory(sysCat.Key)" type="button">
+                    <span class="nav-cat-icon">@sysCat.Icon</span>
+                    <span class="nav-cat-text">@sysCat.Label</span>
+                    <span class="nav-cat-chevron @(sysOpen ? "nav-cat-chevron--open" : "")">◀</span>
+                </button>
+                <div class="nav-sub @(sysOpen ? "nav-sub--open" : "")">
+                    @foreach (var link in sysLinks)
+                    {
+                        <a href="@link.Href" class="nav-item nav-sub-item @(IsActive(link.Href) ? "active" : "")">
+                            <span class="nav-icon">@link.Icon</span><span class="nav-text">@link.Text</span>
+                        </a>
+                    }
+                </div>
             }
         </nav>
         <div class="sidebar-footer">
@@ -86,16 +80,20 @@
     </aside>
 
     <main class="main-content">
-        <header class="topbar">
-            <button class="hamburger" @onclick="ToggleSidebar" aria-label="منو">
-                <span></span><span></span><span></span>
-            </button>
-            <div class="topbar-title">@_pageTitle</div>
-            <div class="topbar-datetime">
-                <span class="topbar-clock" id="clock-display">--:--:--</span>
-                <span class="topbar-date" id="date-display">----/--/--</span>
-            </div>
-        </header>
+        <div class="top-shell">
+            <header class="topbar">
+                <button class="hamburger" @onclick="ToggleSidebar" aria-label="منو">
+                    <span></span><span></span><span></span>
+                </button>
+                <div class="topbar-title">@_pageTitle</div>
+                <QuickSearch />
+                <div class="topbar-datetime">
+                    <span class="topbar-clock" id="clock-display">--:--:--</span>
+                    <span class="topbar-date" id="date-display">----/--/--</span>
+                </div>
+            </header>
+            <WorkspaceBar />
+        </div>
 
         <div class="content-area">
             @Body
@@ -108,32 +106,38 @@
             <span class="bn-icon">🏠</span>
             <span class="bn-label">خانه</span>
         </a>
-        @if (Auth.IsInRole("Admin"))
+        @if (Auth.HasPermission(PermissionCodes.MonitorView))
+        {
+            <a href="/monitoring" class="bottom-nav-item @(IsActive("/monitoring") ? "active" : "")">
+                <span class="bn-icon">📊</span>
+                <span class="bn-label">پایش</span>
+            </a>
+        }
+        @if (Auth.HasPermission(PermissionCodes.DeviceView))
         {
             <a href="/devices" class="bottom-nav-item @(IsActive("/devices") ? "active" : "")">
                 <span class="bn-icon">📟</span>
                 <span class="bn-label">دستگاه‌ها</span>
             </a>
+        }
+        @if (Auth.HasPermission(PermissionCodes.AlarmView))
+        {
             <a href="/alarms" class="bottom-nav-item @(IsActive("/alarms") ? "active" : "")">
                 <span class="bn-icon">🔔</span>
                 <span class="bn-label">هشدارها</span>
             </a>
-            <a href="/billing" class="bottom-nav-item @(IsActive("/billing") ? "active" : "")">
-                <span class="bn-icon">🧾</span>
-                <span class="bn-label">صورتحساب</span>
-            </a>
         }
-        else
+        @if (Auth.HasPermission(PermissionCodes.BillingView))
         {
-            <a href="/centers" class="bottom-nav-item @(IsActive("/centers") ? "active" : "")">
-                <span class="bn-icon">🏢</span>
-                <span class="bn-label">مراکز</span>
-            </a>
             <a href="/billing" class="bottom-nav-item @(IsActive("/billing") ? "active" : "")">
                 <span class="bn-icon">🧾</span>
                 <span class="bn-label">صورتحساب</span>
             </a>
         }
+        <button type="button" class="bottom-nav-item @(_sidebarOpen ? "active" : "")" @onclick="ToggleSidebar" title="همه بخش‌ها">
+            <span class="bn-icon">☰</span>
+            <span class="bn-label">منو</span>
+        </button>
     </nav>
 </div>
 
@@ -156,21 +160,23 @@
 
     private List<NavCategory> _categories => new()
     {
-        new("🏛️", "مدیریت مکان", "loc",
-            new string[] { "/regions", "/provinces", "/cities", "/centers" },
+        new("🏛️", "اطلاعات پایه", "loc",
+            new string[] { "/board-types", "/regions", "/provinces", "/cities", "/centers" },
             new NavLink[] {
+                new("🧩", "انواع برد", "/board-types"),
                 new("🗺️", "مناطق", "/regions"),
                 new("📍", "استان‌ها", "/provinces"),
                 new("🏙️", "شهرها", "/cities"),
                 new("🏢", "مراکز", "/centers")
             }),
         new("📟", "مدیریت دستگاه", "dev",
-            new string[] { "/device-groups", "/devices", "/config", "/calibration" },
+            new string[] { "/device-groups", "/devices", "/config", "/calibration", "/firmware" },
             new NavLink[] {
                 new("📁", "گروه دستگاه", "/device-groups"),
                 new("📟", "مدیریت دستگاه‌ها", "/devices"),
                 new("⚙", "تنظیمات دستگاه", "/config"),
-                new("🔐", "کالیبراسیون کنتور", "/calibration")
+                new("🔐", "کالیبراسیون کنتور", "/calibration"),
+                new("🧩", "فریمور دستگاه", "/firmware")
             }),
         new("🔔", "پایش و هشدار", "mon",
             new string[] { "/monitoring", "/alarms", "/reports", "/limits" },
@@ -195,18 +201,69 @@
     };
 
     private NavCategory _sysCategory => new("👥", "مدیریت سیستم", "sys",
-        new string[] { "/users", "/integrity" },
+        new string[] { "/users", "/roles", "/integrity", "/device-approvals" },
         new NavLink[]
         {
             new("👥", "مدیریت کاربران", "/users"),
-            new("🛡️", "صحت داده‌ها", "/integrity")
+            new("🛡️", "نقش‌ها و مجوزها", "/roles"),
+            new("🔍", "صحت داده‌ها", "/integrity"),
+            new("📟", "تأیید دستگاه‌ها", "/device-approvals")
         });
+
+    /// <summary>
+    /// href → permission code. A link without a code is reserved for SuperAdmin.
+    /// Keeping the map here (not on every page) means a new menu entry cannot be
+    /// added without deciding who may see it.
+    /// </summary>
+    private static readonly Dictionary<string, string?> NavPermissions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["/regions"] = PermissionCodes.CenterManage,
+        ["/board-types"] = PermissionCodes.BoardTypeManage,
+        ["/provinces"] = PermissionCodes.CenterManage,
+        ["/cities"] = PermissionCodes.CenterManage,
+        ["/centers"] = PermissionCodes.CenterManage,
+
+        ["/device-groups"] = PermissionCodes.GroupManage,
+        ["/devices"] = PermissionCodes.DeviceView,
+        ["/config"] = PermissionCodes.ConfigView,
+        ["/calibration"] = PermissionCodes.CalibrationView,
+        ["/firmware"] = PermissionCodes.FirmwareView,
+
+        ["/monitoring"] = PermissionCodes.MonitorView,
+        ["/alarms"] = PermissionCodes.AlarmView,
+        ["/reports"] = PermissionCodes.ReportView,
+        ["/limits"] = PermissionCodes.LimitView,
+
+        ["/billing/tariffs"] = PermissionCodes.BillingView,
+        ["/billing"] = PermissionCodes.BillingView,
+
+        ["/news/manage"] = PermissionCodes.ContentManage,
+        ["/sliders/manage"] = PermissionCodes.ContentManage,
+
+        ["/users"] = PermissionCodes.UserManage,
+        ["/roles"] = PermissionCodes.RoleManage,
+        ["/device-approvals"] = PermissionCodes.EnrollmentApprove,
+        ["/integrity"] = null   // SuperAdmin only
+    };
+
+    private bool CanSee(string href)
+    {
+        if (!Auth.IsLoggedIn) return false;
+        if (!NavPermissions.TryGetValue(href, out var code)) return false;
+        if (string.IsNullOrEmpty(code)) return Auth.IsInRole("SuperAdmin");
+        return Auth.HasPermission(code);
+    }
+
+    /// <summary>Links of a category the current account is allowed to open.</summary>
+    private NavLink[] VisibleLinks(NavCategory cat)
+        => cat.Links.Where(l => CanSee(l.Href)).ToArray();
 
     protected override async Task OnInitializedAsync()
     {
         Nav.LocationChanged += OnLocationChanged;
         Auth.StateChanged += OnAuthStateChanged;
         UpdateTitle();
+        SyncOpenCategory();
         await Task.Delay(100);
         if (!Auth.IsLoggedIn && IsProtectedPage())
             Nav.NavigateTo("/login", true);
@@ -236,7 +293,8 @@
             || uri.Contains("/alarms") || uri.Contains("/billing") || uri.Contains("/reports")
             || uri.Contains("/limits") || uri.Contains("/news") || uri.Contains("/sliders")
             || uri.Contains("/regions") || uri.Contains("/provinces") || uri.Contains("/cities")
-            || uri.Contains("/device-groups") || uri.Contains("/users") || uri.Contains("/calibration");
+            || uri.Contains("/device-groups") || uri.Contains("/users") || uri.Contains("/roles") || uri.Contains("/calibration")
+            || uri.Contains("/device-approvals");
     }
 
     private void OnAuthStateChanged() => StateHasChanged();
@@ -245,16 +303,31 @@
     {
         _sidebarOpen = false;
         UpdateTitle();
+        SyncOpenCategory();
         if (!Auth.IsLoggedIn && IsProtectedPage())
             Nav.NavigateTo("/login", true);
         StateHasChanged();
+    }
+
+    /// <summary>
+    /// Opens the menu section that contains the current page, so a user who lands on
+    /// /calibration from the context bar sees where they are instead of a collapsed tree.
+    /// </summary>
+    private void SyncOpenCategory()
+    {
+        foreach (var cat in _categories)
+            if (cat.Paths.Any(IsActive)) _openCategories.Add(cat.Key);
+
+        if (_sysCategory.Paths.Any(IsActive)) _openCategories.Add(_sysCategory.Key);
     }
 
     private void UpdateTitle()
     {
         var uri = Nav.Uri;
         if (uri.Contains("/users")) _pageTitle = "مدیریت کاربران";
+        else if (uri.Contains("/roles")) _pageTitle = "نقش‌ها و مجوزها";
         else if (uri.Contains("/integrity")) _pageTitle = "صحت داده‌ها";
+        else if (uri.Contains("/device-approvals")) _pageTitle = "تأیید دستگاه‌ها";
         else if (uri.Contains("/regions")) _pageTitle = "مناطق";
         else if (uri.Contains("/provinces")) _pageTitle = "استان‌ها";
         else if (uri.Contains("/cities")) _pageTitle = "شهرها";
@@ -265,6 +338,7 @@
         else if (uri.Contains("/billing")) _pageTitle = "صورتحساب";
         else if (uri.Contains("/centers")) _pageTitle = "مراکز";
         else if (uri.Contains("/calibration")) _pageTitle = "کالیبراسیون کنتور";
+        else if (uri.Contains("/firmware")) _pageTitle = "مدیریت فریمور";
         else if (uri.Contains("/devices")) _pageTitle = "دستگاه‌ها";
         else if (uri.Contains("/config")) _pageTitle = "تنظیمات";
         else if (uri.Contains("/alarms")) _pageTitle = "هشدارها";

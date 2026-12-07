@@ -1,22 +1,23 @@
 using EnergyMonitor.Application.Interfaces;
-using EnergyMonitor.Domain.Interfaces;
+using EnergyMonitor.Domain.Security;
+using EnergyMonitor.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 
 namespace EnergyMonitor.Controllers.V2;
 
-[Authorize]
+[Authorize(Policy = PermissionCodes.MonitorView)]
 [ApiController]
 [Route("api/v2/consumption")]
 public class ConsumptionController : ControllerBase
 {
     private readonly IConsumptionService _consumption;
-    private readonly IDeviceRepository _devices;
+    private readonly ICenterAccess _access;
 
-    public ConsumptionController(IConsumptionService consumption, IDeviceRepository devices)
+    public ConsumptionController(IConsumptionService consumption, ICenterAccess access)
     {
         _consumption = consumption;
-        _devices = devices;
+        _access = access;
     }
 
     [HttpGet("daily/{deviceId}")]
@@ -26,6 +27,10 @@ public class ConsumptionController : ControllerBase
         [FromQuery] DateTime? to,
         CancellationToken ct)
     {
+        // A device id in the URL is caller-supplied: resolve its centre and check it before
+        // returning anything, otherwise any signed-in user can read any meter's history.
+        if (!await _access.CanAccessDeviceAsync(deviceId, ct)) return Forbid();
+
         var fromUtc = from ?? DateTime.UtcNow.AddDays(-7);
         var toUtc = to ?? DateTime.UtcNow;
 
@@ -40,6 +45,8 @@ public class ConsumptionController : ControllerBase
         [FromQuery] int? toYear, [FromQuery] int? toMonth,
         CancellationToken ct)
     {
+        if (!await _access.CanAccessDeviceAsync(deviceId, ct)) return Forbid();
+
         var now = DateTime.UtcNow;
         var fy = fromYear ?? now.Year;
         var fm = fromMonth ?? 1;

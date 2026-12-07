@@ -7,6 +7,14 @@ public interface IEnergySnapshotReader
     Task<IReadOnlyList<EnergySnapshotRowDto>> GetRangeAsync(string deviceId, DateTime fromUtc, DateTime toUtc, CancellationToken ct = default);
 
     /// <summary>
+    /// Same rows as <see cref="GetRangeAsync"/> but streamed oldest-first with legacy
+    /// duplicate timestamps collapsed. Billing folds them into totals on the fly: a year of
+    /// 15-second rows is millions of objects, and materialising them was an avoidable way to
+    /// exhaust memory in the middle of invoicing.
+    /// </summary>
+    IAsyncEnumerable<EnergySnapshotRowDto> StreamRangeAsync(string deviceId, DateTime fromUtc, DateTime toUtc, CancellationToken ct = default);
+
+    /// <summary>
     /// Number of stored telemetry snapshots per clock hour. Used to decide whether a
     /// billing period was actually measured; snapshots are stored for every publish
     /// (including zero-consumption periods), so their density is the honest heartbeat
@@ -14,6 +22,24 @@ public interface IEnergySnapshotReader
     /// </summary>
     Task<IReadOnlyList<SnapshotHourCount>> GetHourlySnapshotCountsAsync(
         string deviceId, DateTime fromUtc, DateTime toUtc, CancellationToken ct = default);
+
+    /// <summary>
+    /// Periods whose energy arrived late (outage / no internet) and was recovered from the
+    /// meter's cumulative counter. The billing completeness gate counts their hours as
+    /// measured, because the meter did measure them — only the delivery was late.
+    /// </summary>
+    Task<IReadOnlyList<RecoveredPeriod>> GetRecoveredPeriodsAsync(
+        string deviceId, DateTime fromUtc, DateTime toUtc, CancellationToken ct = default);
+
+    /// <summary>
+    /// Energy total for one or more devices, computed exactly like billing does: rows that
+    /// share a timestamp (legacy retries) count once. The dashboard used to sum the table
+    /// directly, so a database with legacy duplicates showed a higher number than the
+    /// invoice. This is the single source both should read.
+    /// </summary>
+    Task<ConsumptionTotals> GetDedupedTotalsAsync(
+        IReadOnlyCollection<string> deviceIds, DateTime fromUtc, DateTime toUtc,
+        CancellationToken ct = default);
 
     /// <summary>
     /// Raw per-phase electrical samples for demand/consistency checks. Demand must be
@@ -103,4 +129,17 @@ public class WeightedPfSums
         WeightB += other.WeightB;
         WeightC += other.WeightC;
     }
+}
+
+/// <summary>
+/// Deduplicated consumption total for one or more devices. <see cref="A"/>, <see cref="B"/>
+/// and <see cref="C"/> are per-phase sums; <see cref="Total"/> is what the dashboard shows
+/// and what billing would charge, so both always agree.
+/// </summary>
+public sealed class ConsumptionTotals
+{
+    public decimal A { get; set; }
+    public decimal B { get; set; }
+    public decimal C { get; set; }
+    public decimal Total => A + B + C;
 }

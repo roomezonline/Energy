@@ -3,11 +3,16 @@
 <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta http-equiv="Cache-Control" content="no-cache" />
+    <meta http-equiv="Pragma" content="no-cache" />
+    <meta http-equiv="Expires" content="0" />
     <base href="/" />
-    <link rel="stylesheet" href="css/fonts.css" />
-    <link rel="stylesheet" href="css/home.css" />
-    <link rel="stylesheet" href="css/site.css" />
-    <link rel="stylesheet" href="lib/jalalidatepicker/jalalidatepicker.min.css" />
+    <!-- ?v= is bumped with every UI change: it makes browsers fetch the new CSS/JS
+         instead of reusing a stale copy after a deploy. -->
+    <link rel="stylesheet" href="css/fonts.css?v=20261124" />
+    <link rel="stylesheet" href="css/home.css?v=20261124" />
+    <link rel="stylesheet" href="css/site.css?v=20261124" />
+    <link rel="stylesheet" href="lib/jalalidatepicker/jalalidatepicker.min.css?v=20261124" />
     <link rel="icon" type="image/png" href="favicon.png"/>
     <style>
         .app-loading{display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;height:100dvh;background:linear-gradient(160deg,#f8fafc 0%,#f1f5f9 100%);color:#94a3b8;font-family:Vazirmatn,system-ui,sans-serif;gap:16px}
@@ -34,11 +39,12 @@
         <a class="dismiss" style="cursor:pointer;color:#94a3b8">×</a>
     </div>
 
-    <script src="lib/jalalidatepicker/jalalidatepicker.min.js"></script>
-    <script src="lib/html2pdf.bundle.min.js"></script>
-    <script src="js/pdf-export.js"></script>
-    <script src="js/chart.umd.min.js"></script>
-    <script src="js/charts.js"></script>
+    <script src="lib/jalalidatepicker/jalalidatepicker.min.js?v=20261124"></script>
+    <script src="lib/html2pdf.bundle.min.js?v=20261124"></script>
+    <script src="js/pdf-export.js?v=20261124"></script>
+    <script src="js/chart.umd.min.js?v=20261124"></script>
+    <script src="js/charts.js?v=20261124"></script>
+    <script src="js/quicksearch.js?v=20261124"></script>
     <script>window._chartReady = true;</script>
     <script src="_framework/blazor.webassembly.js"></script>
     <script>

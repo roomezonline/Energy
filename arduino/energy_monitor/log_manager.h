@@ -3,7 +3,7 @@
 
 #include <Arduino.h>
 
-#define LOG_BUFFER_SIZE 60
+#define LOG_BUFFER_SIZE 40
 #define LOG_LINE_MAX 180
 
 class LogManager {

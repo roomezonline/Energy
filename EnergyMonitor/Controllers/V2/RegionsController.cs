@@ -3,10 +3,11 @@ using EnergyMonitor.Data;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using EnergyMonitor.Domain.Security;
 
 namespace EnergyMonitor.Controllers.V2;
 
-[Authorize(Roles = "SuperAdmin,RegionalAdmin")]
+[Authorize]
 [ApiController]
 [Route("api/v2/regions")]
 public class RegionsController : ControllerBase
@@ -29,6 +30,8 @@ public class RegionsController : ControllerBase
         return Ok(entity);
     }
 
+    [Authorize(Policy = PermissionCodes.CenterManage)]
+
     [HttpPost]
     public async Task<IActionResult> Create([FromBody] RegionDto dto, CancellationToken ct)
     {
@@ -46,6 +49,8 @@ public class RegionsController : ControllerBase
         return CreatedAtAction(nameof(Get), new { id = entity.Id }, entity);
     }
 
+    [Authorize(Policy = PermissionCodes.CenterManage)]
+
     [HttpPut("{id:guid}")]
     public async Task<IActionResult> Update(Guid id, [FromBody] RegionDto dto, CancellationToken ct)
     {
@@ -61,6 +66,8 @@ public class RegionsController : ControllerBase
         await _db.SaveChangesAsync(ct);
         return Ok(entity);
     }
+
+    [Authorize(Policy = PermissionCodes.CenterManage)]
 
     [HttpDelete("{id:guid}")]
     public async Task<IActionResult> Delete(Guid id, CancellationToken ct)

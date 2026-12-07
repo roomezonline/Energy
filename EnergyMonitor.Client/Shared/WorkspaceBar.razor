@@ -1,0 +1,234 @@
+@using EnergyMonitor.Domain.Security
+@inject WorkspaceService Workspace
+@inject NavigationManager Nav
+@inject AuthService Auth
+@implements IDisposable
+
+@if (_visible)
+{
+    <div class="wsbar" dir="rtl">
+        <div class="wsbar-chain">
+            <span class="wsbar-cap">مسیر کاری</span>
+
+            <label class="wsbar-node" title="انتخاب مرکز">
+                <span class="wsbar-ico">🏢</span>
+                <select class="wsbar-sel" @onchange="OnCenterChanged" aria-label="مرکز فعال">
+                    @foreach (var c in Workspace.Centers)
+                    {
+                        <option value="@c.Id" selected="@(Workspace.CenterId == c.Id)">@c.Name</option>
+                    }
+                </select>
+            </label>
+
+            <span class="wsbar-arrow" aria-hidden="true">←</span>
+
+            <label class="wsbar-node @(_devices.Count == 0 ? "is-empty" : "")" title="انتخاب دستگاه">
+                <span class="wsbar-ico">📟</span>
+                @if (Workspace.Device is { } current)
+                {
+                    <span class="wsbar-status @(current.IsOnline ? "on" : "off")"
+                          title="@(current.IsOnline ? "آنلاین" : "بدون ارتباط اخیر")"></span>
+                }
+                <select class="wsbar-sel" @onchange="OnDeviceChanged" disabled="@(_devices.Count == 0)" aria-label="دستگاه فعال">
+                    <option value="" selected="@(Workspace.DeviceId is null)">
+                        @(_devices.Count == 0 ? "بدون دستگاه" : "انتخاب دستگاه")
+                    </option>
+                    @foreach (var d in _devices)
+                    {
+                        <option value="@d.DeviceId" selected="@(Workspace.DeviceId == d.DeviceId)">
+                            @d.DeviceId — @d.DisplayName
+                        </option>
+                    }
+                </select>
+            </label>
+        </div>
+
+        <nav class="wsbar-links" aria-label="دسترسی سریع">
+            @if (Auth.HasPermission(PermissionCodes.MonitorView))
+            {
+                <a class="wsbar-link @(IsOn("/monitoring") ? "active" : "")" href="@Link("/monitoring")" title="پایش لحظه‌ای دستگاه">
+                    <span class="wsbar-l-ico">📊</span><span class="wsbar-l-txt">پایش</span>
+                </a>
+            }
+            @if (Auth.HasPermission(PermissionCodes.DeviceView))
+            {
+                <a class="wsbar-link @(IsOn("/devices") ? "active" : "")" href="@Link("/devices")" title="فهرست دستگاه‌های مرکز">
+                    <span class="wsbar-l-ico">📟</span><span class="wsbar-l-txt">دستگاه‌ها</span>
+                </a>
+            }
+            @if (Auth.HasPermission(PermissionCodes.ConfigView))
+            {
+                <a class="wsbar-link @(IsOn("/config") ? "active" : "")" href="@Link("/config")" title="تنظیمات دستگاه">
+                    <span class="wsbar-l-ico">⚙</span><span class="wsbar-l-txt">تنظیمات</span>
+                </a>
+            }
+            @if (Auth.HasPermission(PermissionCodes.CalibrationView))
+            {
+                <a class="wsbar-link @(IsOn("/calibration") ? "active" : "")" href="@Link("/calibration")" title="کالیبراسیون دستگاه">
+                    <span class="wsbar-l-ico">🔐</span><span class="wsbar-l-txt">کالیبراسیون</span>
+                </a>
+            }
+        </nav>
+    </div>
+}
+
+@code {
+    /// <summary>Pages that read <c>?center=</c> / <c>?device=</c> from the URL.</summary>
+    private static readonly HashSet<string> ContextPages = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "/devices", "/monitoring", "/config", "/calibration"
+    };
+
+    private bool _visible;
+    private bool _navigating;
+    private List<WorkspaceDevice> _devices = new();
+    private bool _subscribed;
+
+    protected override async Task OnInitializedAsync()
+    {
+        Workspace.Changed += OnWorkspaceChanged;
+        Nav.LocationChanged += OnLocationChanged;
+        Auth.StateChanged += OnAuthStateChanged;
+        _subscribed = true;
+
+        await Workspace.EnsureLoadedAsync();
+        await ApplyQueryAsync();
+        Refresh();
+    }
+
+    private void OnWorkspaceChanged()
+    {
+        Refresh();
+        _ = InvokeAsync(StateHasChanged);
+    }
+
+    private void OnAuthStateChanged()
+    {
+        // Sign-in happens on another layout (login page), so the bar has no data yet.
+        _ = EnsureAndRefreshAsync();
+    }
+
+    private void OnLocationChanged(object? sender, LocationChangedEventArgs e)
+    {
+        // A link may carry a different device than the bar shows; adopt it. Guarded so the
+        // navigation we cause ourselves cannot bounce back and forth.
+        if (_navigating) return;
+        _ = ApplyQueryAndRefreshAsync();
+    }
+
+    private async Task ApplyQueryAndRefreshAsync()
+    {
+        await Workspace.EnsureLoadedAsync();
+        await ApplyQueryAsync();
+        Refresh();
+        await InvokeAsync(StateHasChanged);
+    }
+
+    private async Task EnsureAndRefreshAsync()
+    {
+        await Workspace.EnsureLoadedAsync();
+        Refresh();
+        await InvokeAsync(StateHasChanged);
+    }
+
+    private void Refresh()
+    {
+        _devices = Workspace.DevicesInScope.ToList();
+        _visible = Auth.IsLoggedIn
+                   && Workspace.Centers.Count > 0
+                   && (Auth.HasPermission(PermissionCodes.DeviceView) || Auth.HasPermission(PermissionCodes.MonitorView));
+    }
+
+    private async Task ApplyQueryAsync()
+    {
+        var query = ParseQuery(Nav.Uri);
+        Guid? centerId = query.TryGetValue("center", out var rawCenter) && Guid.TryParse(rawCenter, out var parsed)
+            ? parsed
+            : null;
+        query.TryGetValue("device", out var rawDevice);
+        if (centerId is null && string.IsNullOrWhiteSpace(rawDevice)) return;
+
+        await Workspace.ApplyFromQueryAsync(centerId, rawDevice);
+    }
+
+    private async Task OnCenterChanged(ChangeEventArgs e)
+    {
+        Guid? centerId = Guid.TryParse(Convert.ToString(e.Value), out var parsed) ? parsed : null;
+        await Workspace.SelectCenterAsync(centerId);
+        NavigateWithContext();
+    }
+
+    private async Task OnDeviceChanged(ChangeEventArgs e)
+    {
+        var deviceId = Convert.ToString(e.Value);
+        await Workspace.SelectDeviceAsync(deviceId);
+        NavigateWithContext();
+    }
+
+    /// <summary>
+    /// On a context-aware page the switch must take effect immediately, so the page gets
+    /// the new selection through its query parameters. Elsewhere the choice is only
+    /// remembered (the next jump link will carry it) — no surprise redirects.
+    /// </summary>
+    private void NavigateWithContext()
+    {
+        var path = new Uri(Nav.Uri).AbsolutePath.TrimEnd('/');
+        if (path.Length == 0) path = "/";
+        if (!ContextPages.Contains(path))
+        {
+            Refresh();
+            StateHasChanged();
+            return;
+        }
+
+        var uri = BuildUri(path);
+        if (string.Equals(uri, Nav.Uri, StringComparison.Ordinal)) return;
+
+        _navigating = true;
+        try { Nav.NavigateTo(uri, replace: true); }
+        finally { _navigating = false; }
+    }
+
+    private string Link(string path) => BuildUri(path);
+
+    private string BuildUri(string path)
+    {
+        var parameters = new Dictionary<string, object?>();
+        if (Workspace.CenterId is Guid centerId) parameters["center"] = centerId.ToString();
+        if (!string.IsNullOrEmpty(Workspace.DeviceId)) parameters["device"] = Workspace.DeviceId;
+
+        return parameters.Count == 0
+            ? path
+            : Nav.GetUriWithQueryParameters(path, parameters);
+    }
+
+    private bool IsOn(string path)
+    {
+        var current = new Uri(Nav.Uri).AbsolutePath.TrimEnd('/');
+        return string.Equals(current, path, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static Dictionary<string, string> ParseQuery(string uri)
+    {
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var index = uri.IndexOf('?');
+        if (index < 0 || index == uri.Length - 1) return result;
+
+        foreach (var pair in uri[(index + 1)..].Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var separator = pair.IndexOf('=');
+            var key = separator < 0 ? pair : pair[..separator];
+            var value = separator < 0 ? "" : pair[(separator + 1)..];
+            result[Uri.UnescapeDataString(key)] = Uri.UnescapeDataString(value.Replace("+", " "));
+        }
+        return result;
+    }
+
+    public void Dispose()
+    {
+        if (!_subscribed) return;
+        Workspace.Changed -= OnWorkspaceChanged;
+        Nav.LocationChanged -= OnLocationChanged;
+        Auth.StateChanged -= OnAuthStateChanged;
+    }
+}

@@ -21,6 +21,19 @@ public class SaveInvoiceRequest
     public Guid? IdempotencyKey { get; set; }
     public Guid? CreatedByUserId { get; set; }
     public List<BillingOverrideItem>? Overrides { get; set; }
+
+    /// <summary>
+    /// The operator has explicitly accepted issuing this invoice from a device whose
+    /// calibration was never validated against a reference meter.
+    ///
+    /// Manual multiplicative calibration is the normal, supported way to operate the
+    /// meter: the factors live on the device and the numbers it sends are already
+    /// calibrated. The reference-meter certificate is an OPTIONAL seal, not a
+    /// prerequisite for billing. Without this flag the server still refuses, so an
+    /// automated caller can never produce an uncalibrated "final" invoice by accident;
+    /// with it, the human decision is recorded in the log.
+    /// </summary>
+    public bool AcknowledgeUncalibrated { get; set; }
 }
 
 public class SaveInvoiceResult

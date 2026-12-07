@@ -1,0 +1,506 @@
+@page "/roles"
+@using System.Net.Http.Json
+@using EnergyMonitor.Domain.Security
+@inject HttpClient Http
+@inject IJSRuntime JS
+@inject AuthService Auth
+@inject ToastService Toast
+
+@if (Auth.HasPermission(PermissionCodes.RoleManage))
+{
+<div class="rol-container">
+    <div class="rol-top">
+        <div class="rol-top-l">
+            <span class="rol-icon">🛡️</span>
+            <h2 class="rol-title">نقش‌ها و مجوزها</h2>
+            @if (_roles.Count > 0)
+            {
+                <span class="rol-count">@_roles.Count نقش</span>
+            }
+        </div>
+        <div class="rol-top-r">
+            <button class="rol-btn rol-btn-help" @onclick="() => _showHelp = true" title="راهنما">❓</button>
+            <button class="rol-btn rol-btn-add" @onclick="OpenCreate">+ نقش جدید</button>
+        </div>
+    </div>
+
+    @if (_loading)
+    {
+        <div class="rol-loading"><div class="rol-spinner"></div></div>
+    }
+    else if (_roles.Count == 0)
+    {
+        <div class="rol-empty">
+            <div class="rol-empty-icon">🛡️</div>
+            <div class="rol-empty-t">نقشی تعریف نشده</div>
+            <div class="rol-empty-d">روی «+ نقش جدید» کلیک کنید و مجوزهای آن را مشخص کنید.</div>
+        </div>
+    }
+    else
+    {
+        <div class="rol-grid">
+            @foreach (var r in _roles)
+            {
+                <div class="rol-card">
+                    <div class="rol-card-bar @(r.IsSystem ? "rol-bar--sys" : "rol-bar--custom")"></div>
+                    <div class="rol-card-body">
+                        <div class="rol-card-top">
+                            <div class="rol-card-name">@r.Name</div>
+                            <span class="rol-badge @(r.IsSystem ? "rol-badge--sys" : "rol-badge--custom")">@(r.IsSystem ? "سیستمی" : "سفارشی")</span>
+                        </div>
+                        <div class="rol-card-code ltr">@r.Code</div>
+                        @if (!string.IsNullOrWhiteSpace(r.Description))
+                        {
+                            <div class="rol-card-desc">@r.Description</div>
+                        }
+                        <div class="rol-card-meta">
+                            <span class="rol-chip">رتبه @Fa(r.Rank.ToString())</span>
+                            <span class="rol-chip">@Fa(r.UserCount.ToString()) کاربر</span>
+                            <span class="rol-chip">@Fa(r.Permissions.Count.ToString()) مجوز</span>
+                            @if (r.IsCenterScoped)
+                            {
+                                <span class="rol-chip rol-chip--scope">محدود به مرکز</span>
+                            }
+                            else
+                            {
+                                <span class="rol-chip rol-chip--global">سراسری</span>
+                            }
+                        </div>
+                        <div class="rol-perms">
+                            @foreach (var p in PermissionTitles(r.Permissions))
+                            {
+                                <span class="rol-perm">@p</span>
+                            }
+                        </div>
+                    </div>
+                    <div class="rol-card-ftr">
+                        <div class="rol-card-acts">
+                            @if (r.Code != "SuperAdmin")
+                            {
+                                <button class="rol-btn-sm rol-btn-edit" @onclick="() => OpenEdit(r)">ویرایش</button>
+                                @if (!r.IsSystem && r.UserCount == 0)
+                                {
+                                    <button class="rol-btn-sm rol-btn-del" @onclick="() => ConfirmDelete(r)">حذف</button>
+                                }
+                            }
+                            else
+                            {
+                                <span class="rol-note">همیشه همهٔ مجوزها را دارد</span>
+                            }
+                        </div>
+                    </div>
+                </div>
+            }
+        </div>
+    }
+</div>
+
+@* Help modal *@
+@if (_showHelp)
+{
+    <div class="rol-overlay" @onclick="() => _showHelp = false">
+        <div class="rol-modal rol-modal-help" @onclick:stopPropagation>
+            <div class="rol-mh">
+                <span class="rol-mh-icon">📘</span>
+                <span class="rol-mh-t">راهنمای نقش و مجوز</span>
+                <button class="rol-mh-x" @onclick="() => _showHelp = false">&times;</button>
+            </div>
+            <div class="rol-mb">
+                <p class="rol-mb-intro"><strong>نقش</strong> مجموعه‌ای از مجوزهاست. هر کاربر یک نقش دارد و مجوزهای همان نقش را می‌گیرد.</p>
+                <div class="rol-mb-step"><span class="rol-step-n">۱</span><span>برای ساخت نقش جدید، کد انگلیسی و نام نمایشی را وارد کنید.</span></div>
+                <div class="rol-mb-step"><span class="rol-step-n">۲</span><span>مجوزهای لازم را از گروه‌های زیر تیک بزنید.</span></div>
+                <div class="rol-mb-step"><span class="rol-step-n">۳</span><span>«رتبه» سطح اقتدار است: هر کس فقط می‌تواند کاربرانی با رتبهٔ کمتر از خودش بسازد.</span></div>
+                <div class="rol-mb-tip">💡 تغییر مجوزها بلافاصله روی همهٔ کاربران آن نقش اثر می‌گذارد (بدون نیاز به ورود دوباره).</div>
+                <div class="rol-mb-warn">⚠️ نقش سوپر ادمین قابل ویرایش یا حذف نیست و همیشه همهٔ مجوزها را دارد.</div>
+            </div>
+            <div class="rol-mf">
+                <button class="rol-btn rol-btn-help" @onclick="() => _showHelp = false">متوجه شدم</button>
+            </div>
+        </div>
+    </div>
+}
+
+@* Create / Edit modal *@
+@if (_showModal)
+{
+    <div class="rol-overlay" @onclick="CloseModal">
+        <div class="rol-modal rol-modal-form" @onclick:stopPropagation>
+            <div class="rol-mh">
+                <span class="rol-mh-t">@(_editingId == Guid.Empty ? "نقش جدید" : "ویرایش نقش")</span>
+                <button class="rol-mh-x" @onclick="CloseModal">&times;</button>
+            </div>
+            <div class="rol-mb">
+                <div class="rol-row">
+                    <div class="rol-fg">
+                        <label class="rol-fl">کد نقش</label>
+                        <input @bind="_code" class="rol-fi ltr" placeholder="Technician" disabled="@(_editingId != Guid.Empty)" />
+                        <div class="rol-fh">حروف انگلیسی، عدد و _ ؛ بعد از ساخت قابل تغییر نیست.</div>
+                    </div>
+                    <div class="rol-fg">
+                        <label class="rol-fl">نام نمایشی</label>
+                        <input @bind="_name" class="rol-fi" placeholder="تکنسین" />
+                    </div>
+                </div>
+                <div class="rol-fg">
+                    <label class="rol-fl">توضیح</label>
+                    <input @bind="_description" class="rol-fi" placeholder="این نقش چه کاری انجام می‌دهد؟" />
+                </div>
+                <div class="rol-row">
+                    <div class="rol-fg">
+                        <label class="rol-fl">رتبه</label>
+                        <input @bind="_rank" type="number" min="1" class="rol-fi ltr" />
+                        <div class="rol-fh">عدد بزرگ‌تر = اقتدار بیشتر. باید کمتر از رتبهٔ شما باشد.</div>
+                    </div>
+                    <div class="rol-fg rol-fg-tgl">
+                        <label class="rol-fl">دامنه</label>
+                        <label class="rol-tgl">
+                            <input type="checkbox" @bind="_isCenterScoped" />
+                            <span class="rol-tgl-sl"></span>
+                            <span class="rol-tgl-lbl">@(_isCenterScoped ? "محدود به یک مرکز" : "سراسری")</span>
+                        </label>
+                    </div>
+                </div>
+
+                <div class="rol-perm-head">
+                    <span>مجوزها</span>
+                    <span class="rol-perm-count">@Fa(_selected.Count.ToString()) انتخاب شده</span>
+                </div>
+
+                @foreach (var g in _catalog)
+                {
+                    <div class="rol-group">
+                        <div class="rol-group-t">@g.Group</div>
+                        <div class="rol-group-items">
+                            @foreach (var item in g.Items)
+                            {
+                                <label class="rol-chk">
+                                    <input type="checkbox"
+                                           checked="@_selected.Contains(item.Code)"
+                                           @onchange="(e) => TogglePermission(item.Code, (bool)(e.Value ?? false))" />
+                                    <span class="rol-chk-t">@item.Title</span>
+                                    <span class="rol-chk-c ltr">@item.Code</span>
+                                </label>
+                            }
+                        </div>
+                    </div>
+                }
+            </div>
+            <div class="rol-mf">
+                <button class="rol-btn rol-btn-cancel" @onclick="CloseModal">انصراف</button>
+                <button class="rol-btn rol-btn-save" @onclick="Save" disabled="@_saving">@(_saving ? "..." : "ذخیره")</button>
+            </div>
+        </div>
+    </div>
+}
+}
+else
+{
+    <div class="rol-denied">
+        <div class="rol-denied-icon">🔒</div>
+        <h3>دسترسی محدود</h3>
+        <p>تعریف نقش و مجوز فقط برای کسانی است که مجوز «تعریف نقش و مجوز» دارند.</p>
+        <a href="/dashboard" class="rol-back-link">← بازگشت به داشبورد</a>
+    </div>
+}
+
+@code {
+    private List<RoleDto> _roles = new();
+    private List<CatalogGroup> _catalog = new();
+    private Dictionary<string, string> _titles = new();
+    private bool _loading = true, _saving, _showModal, _showHelp;
+
+    private Guid _editingId = Guid.Empty;
+    private string _code = "", _name = "", _description = "";
+    private int _rank = 10;
+    private bool _isCenterScoped = true;
+    private HashSet<string> _selected = new(StringComparer.OrdinalIgnoreCase);
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (!Auth.HasPermission(PermissionCodes.RoleManage)) return;
+        await Load();
+        await LoadCatalog();
+    }
+
+    private async Task Load()
+    {
+        _loading = true; StateHasChanged();
+        try
+        {
+            _roles = await Http.GetFromJsonAsync<List<RoleDto>>("api/v2/roles") ?? new();
+        }
+        catch { Toast.ShowError("خطا در دریافت نقش‌ها"); }
+        _loading = false; StateHasChanged();
+    }
+
+    private async Task LoadCatalog()
+    {
+        try
+        {
+            var res = await Http.GetFromJsonAsync<CatalogResponse>("api/v2/roles/catalog");
+            _catalog = res?.Groups ?? new();
+            _titles = _catalog
+                .SelectMany(g => g.Items)
+                .GroupBy(i => i.Code, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.First().Title, StringComparer.OrdinalIgnoreCase);
+        }
+        catch { Toast.ShowError("خطا در دریافت فهرست مجوزها"); }
+    }
+
+    private IEnumerable<string> PermissionTitles(IEnumerable<string> codes)
+        => codes.Select(c => _titles.GetValueOrDefault(c, c)).OrderBy(t => t);
+
+    private void TogglePermission(string code, bool selected)
+    {
+        if (selected) _selected.Add(code); else _selected.Remove(code);
+    }
+
+    private void OpenCreate()
+    {
+        _editingId = Guid.Empty;
+        _code = ""; _name = ""; _description = "";
+        _rank = 10; _isCenterScoped = true;
+        _selected = new(StringComparer.OrdinalIgnoreCase) { PermissionCodes.DashboardView };
+        _showModal = true;
+    }
+
+    private void OpenEdit(RoleDto r)
+    {
+        _editingId = r.Id;
+        _code = r.Code; _name = r.Name; _description = r.Description ?? "";
+        _rank = r.Rank; _isCenterScoped = r.IsCenterScoped;
+        _selected = new HashSet<string>(r.Permissions, StringComparer.OrdinalIgnoreCase);
+        _showModal = true;
+    }
+
+    private void CloseModal() => _showModal = false;
+
+    private async Task Save()
+    {
+        if (_editingId == Guid.Empty && string.IsNullOrWhiteSpace(_code)) { Toast.ShowError("کد نقش را وارد کنید"); return; }
+        if (string.IsNullOrWhiteSpace(_name)) { Toast.ShowError("نام نمایشی را وارد کنید"); return; }
+        if (_selected.Count == 0) { Toast.ShowError("حداقل یک مجوز انتخاب کنید"); return; }
+
+        _saving = true; StateHasChanged();
+        try
+        {
+            var body = new
+            {
+                code = _code.Trim(),
+                name = _name.Trim(),
+                description = string.IsNullOrWhiteSpace(_description) ? null : _description.Trim(),
+                rank = _rank,
+                isCenterScoped = _isCenterScoped,
+                permissions = _selected.ToList()
+            };
+
+            HttpResponseMessage resp;
+            if (_editingId == Guid.Empty)
+                resp = await Http.PostAsJsonAsync("api/v2/roles", body);
+            else
+                resp = await Http.PutAsJsonAsync($"api/v2/roles/{_editingId}", body);
+
+            if (resp.IsSuccessStatusCode)
+            {
+                var wasCreate = _editingId == Guid.Empty;
+                _showModal = false;
+                await Load();
+                Toast.ShowSuccess(wasCreate ? "نقش با موفقیت ایجاد شد" : "نقش با موفقیت ویرایش شد");
+            }
+            else
+            {
+                var err = await resp.Content.ReadFromJsonAsync<ErrorResponse>();
+                Toast.ShowError(err?.error ?? "خطا در ذخیره نقش");
+            }
+        }
+        catch { Toast.ShowError("خطا در ارتباط با سرور"); }
+        _saving = false; StateHasChanged();
+    }
+
+    private async Task ConfirmDelete(RoleDto r)
+    {
+        if (!await JS.InvokeAsync<bool>("confirm", $"حذف نقش «{r.Name}»؟")) return;
+        try
+        {
+            var resp = await Http.DeleteAsync($"api/v2/roles/{r.Id}");
+            if (!resp.IsSuccessStatusCode)
+            {
+                var err = await resp.Content.ReadFromJsonAsync<ErrorResponse>();
+                Toast.ShowError(err?.error ?? "خطا در حذف نقش");
+                return;
+            }
+            await Load();
+            Toast.ShowSuccess("نقش حذف شد");
+        }
+        catch { Toast.ShowError("خطا در حذف نقش"); }
+    }
+
+    private static string Fa(string s)
+    {
+        if (string.IsNullOrEmpty(s)) return s;
+        var sb = new System.Text.StringBuilder(s.Length);
+        foreach (var ch in s)
+            sb.Append(ch is >= '0' and <= '9' ? (char)('\u06F0' + (ch - '0')) : ch);
+        return sb.ToString();
+    }
+
+    public class RoleDto
+    {
+        public Guid Id { get; set; }
+        public string Code { get; set; } = "";
+        public string Name { get; set; } = "";
+        public string? Description { get; set; }
+        public int Rank { get; set; }
+        public bool IsSystem { get; set; }
+        public bool IsCenterScoped { get; set; }
+        public List<string> Permissions { get; set; } = new();
+        public int UserCount { get; set; }
+    }
+
+    public class CatalogResponse
+    {
+        public List<CatalogGroup> Groups { get; set; } = new();
+    }
+
+    public class CatalogGroup
+    {
+        public string Group { get; set; } = "";
+        public List<CatalogItem> Items { get; set; } = new();
+    }
+
+    public class CatalogItem
+    {
+        public string Code { get; set; } = "";
+        public string Title { get; set; } = "";
+    }
+
+    public class ErrorResponse { public string error { get; set; } = ""; }
+}
+
+<style>
+/* ═══════════════════════════════════════════
+   Roles & permissions page
+   ═══════════════════════════════════════════ */
+.rol-container{max-width:1200px;margin:0 auto;padding:24px 16px}
+.rol-top{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:24px;flex-wrap:wrap}
+.rol-top-l{display:flex;align-items:center;gap:10px}
+.rol-icon{font-size:24px}
+.rol-title{font-size:18px;font-weight:800;color:var(--text);margin:0}
+.rol-count{font-size:11px;font-weight:600;color:var(--text-secondary);background:var(--bg);padding:2px 10px;border-radius:20px}
+.rol-top-r{display:flex;gap:8px}
+.rol-btn{display:inline-flex;align-items:center;gap:6px;padding:10px 18px;border-radius:10px;font-size:13px;font-weight:600;border:none;cursor:pointer;transition:all .2s;font-family:var(--font);white-space:nowrap;text-decoration:none}
+.rol-btn:active{transform:scale(.95)}
+.rol-btn-add{background:var(--grad-blue);color:#fff}
+.rol-btn-add:hover{box-shadow:var(--shadow-blue);transform:translateY(-1px)}
+.rol-btn-help{background:var(--bg);color:var(--text-secondary);border:1px solid var(--border);padding:10px 12px}
+.rol-btn-help:hover{background:var(--bg-alt);color:var(--text)}
+.rol-btn-cancel{background:var(--bg);color:var(--text-secondary);border:1px solid var(--border)}
+.rol-btn-cancel:hover{background:var(--bg-alt)}
+.rol-btn-save{background:var(--grad-blue);color:#fff}
+.rol-btn-save:hover{box-shadow:var(--shadow-blue);transform:translateY(-1px)}
+.rol-btn-save:disabled{opacity:.5;cursor:not-allowed;transform:none;box-shadow:none}
+
+.rol-loading{text-align:center;padding:80px 20px}
+.rol-spinner{width:36px;height:36px;border:3px solid var(--border);border-top-color:var(--blue);border-radius:50%;animation:rol-spin .7s linear infinite;margin:0 auto}
+@@keyframes rol-spin{to{transform:rotate(360deg)}}
+.rol-empty{text-align:center;padding:60px 20px}
+.rol-empty-icon{font-size:48px;margin-bottom:12px;opacity:.4}
+.rol-empty-t{font-size:16px;font-weight:700;color:var(--text);margin-bottom:6px}
+.rol-empty-d{font-size:13px;color:var(--text-secondary)}
+
+.rol-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(360px,1fr));gap:14px}
+.rol-card{background:var(--bg-card);border:1px solid var(--border);border-radius:14px;overflow:hidden;transition:all .25s;display:flex;flex-direction:column}
+.rol-card:hover{border-color:var(--blue);box-shadow:0 4px 20px rgba(59,130,246,.1);transform:translateY(-2px)}
+.rol-card-bar{height:4px;flex-shrink:0}
+.rol-bar--sys{background:var(--grad-blue)}
+.rol-bar--custom{background:var(--grad-green)}
+.rol-card-body{padding:16px 16px 12px;flex:1}
+.rol-card-top{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px}
+.rol-card-name{font-size:16px;font-weight:700;color:var(--text)}
+.rol-badge{font-size:10px;font-weight:700;padding:3px 10px;border-radius:20px;white-space:nowrap}
+.rol-badge--sys{background:var(--blue-bg);color:var(--blue);border:1px solid var(--border)}
+.rol-badge--custom{background:var(--green-bg);color:var(--green);border:1px solid var(--border)}
+.rol-card-code{font-size:12px;color:var(--text-muted);margin-bottom:8px}
+.rol-card-desc{font-size:12px;color:var(--text-secondary);line-height:1.7;margin-bottom:10px}
+.rol-card-meta{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px}
+.rol-chip{font-size:11px;font-weight:600;padding:2px 9px;border-radius:20px;background:var(--bg);color:var(--text-secondary)}
+.rol-chip--scope{background:var(--blue-bg);color:var(--blue)}
+.rol-chip--global{background:var(--gold-bg);color:var(--gold)}
+.rol-perms{display:flex;flex-wrap:wrap;gap:5px;max-height:110px;overflow-y:auto}
+.rol-perm{font-size:10.5px;padding:2px 8px;border-radius:6px;background:var(--bg-alt);color:var(--text-secondary);border:1px solid var(--border)}
+.rol-card-ftr{display:flex;align-items:center;justify-content:flex-end;gap:8px;padding:10px 16px;border-top:1px solid var(--border);background:var(--bg-alt)}
+.rol-card-acts{display:flex;gap:6px;align-items:center}
+.rol-btn-sm{padding:6px 14px;border-radius:8px;font-size:12px;font-weight:600;border:none;cursor:pointer;transition:all .2s;font-family:var(--font)}
+.rol-btn-sm:active{transform:scale(.93)}
+.rol-btn-edit{background:var(--blue-bg);color:var(--blue)}
+.rol-btn-edit:hover{background:var(--blue);color:#fff}
+.rol-btn-del{background:var(--red-bg);color:var(--red)}
+.rol-btn-del:hover{background:var(--red);color:#fff}
+.rol-note{font-size:11px;color:var(--text-muted)}
+
+.rol-overlay{position:fixed;inset:0;z-index:100;background:rgba(0,0,0,.2);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;padding:16px;animation:rol-fade .2s ease}
+@@keyframes rol-fade{from{opacity:0}to{opacity:1}}
+.rol-modal{background:var(--bg-card);border:1px solid var(--border);border-radius:16px;width:100%;max-height:90vh;overflow-y:auto;box-shadow:0 20px 60px rgba(0,0,0,.15);animation:rol-up .35s cubic-bezier(.34,1.56,.64,1)}
+@@keyframes rol-up{from{opacity:0;transform:translateY(24px) scale(.97)}to{opacity:1;transform:translateY(0) scale(1)}}
+.rol-modal-form{max-width:760px}
+.rol-modal-help{max-width:500px}
+.rol-mh{display:flex;align-items:center;gap:10px;padding:18px 20px 14px;border-bottom:1px solid var(--border);position:sticky;top:0;background:var(--bg-card);z-index:1}
+.rol-mh-icon{font-size:18px}
+.rol-mh-t{flex:1;font-size:15px;font-weight:700;color:var(--text)}
+.rol-mh-x{background:none;border:none;font-size:22px;color:var(--text-muted);cursor:pointer;padding:0;line-height:1;transition:color .2s;width:32px;height:32px;display:flex;align-items:center;justify-content:center;border-radius:8px}
+.rol-mh-x:hover{background:var(--bg);color:var(--text)}
+.rol-mb{padding:16px 20px}
+.rol-mb-intro{font-size:13px;line-height:1.7;color:var(--text-secondary);margin-bottom:14px}
+.rol-mb-step{display:flex;gap:10px;align-items:flex-start;margin-bottom:10px;font-size:13px;line-height:1.6;color:var(--text)}
+.rol-step-n{width:22px;height:22px;border-radius:50%;background:var(--grad-blue);color:#fff;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;flex-shrink:0;margin-top:2px}
+.rol-mb-tip{background:var(--gold-bg);border-right:3px solid var(--gold);padding:10px 14px;border-radius:10px;margin-top:12px;font-size:12px;color:#92400e;line-height:1.6}
+.rol-mb-warn{background:var(--red-bg);border-right:3px solid var(--red);padding:10px 14px;border-radius:10px;margin-top:8px;font-size:12px;color:#991b1b;line-height:1.6}
+.rol-mf{display:flex;gap:8px;justify-content:flex-end;padding:12px 20px 18px;border-top:1px solid var(--border)}
+
+.rol-row{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.rol-fg{margin-bottom:14px}
+.rol-fg:last-child{margin-bottom:0}
+.rol-fg-tgl{display:flex;flex-direction:column;justify-content:flex-start}
+.rol-fl{display:block;font-size:12px;font-weight:600;color:var(--text-secondary);margin-bottom:5px}
+.rol-fh{font-size:11px;color:var(--text-muted);margin-top:5px;line-height:1.6}
+.rol-fi{width:100%;padding:10px 14px;border:1px solid var(--border);border-radius:10px;background:var(--bg-card);color:var(--text);font-size:13px;outline:none;transition:border-color .2s,box-shadow .2s;font-family:var(--font)}
+.rol-fi:focus{border-color:var(--blue);box-shadow:0 0 0 3px var(--blue-glow)}
+.rol-fi::placeholder{color:var(--text-muted)}
+.rol-fi:disabled{background:var(--bg-alt);color:var(--text-muted)}
+.rol-tgl{display:inline-flex;align-items:center;gap:10px;cursor:pointer;user-select:none}
+.rol-tgl input{opacity:0;width:0;height:0}
+.rol-tgl-sl{position:relative;width:42px;height:24px;background:var(--border);border-radius:24px;transition:.3s;flex-shrink:0}
+.rol-tgl-sl::before{content:'';position:absolute;height:18px;width:18px;left:3px;bottom:3px;background:#fff;border-radius:50%;transition:.3s}
+.rol-tgl input:checked+.rol-tgl-sl{background:var(--grad-blue)}
+.rol-tgl input:checked+.rol-tgl-sl::before{transform:translateX(18px)}
+.rol-tgl-lbl{font-size:13px;font-weight:600;color:var(--text)}
+
+.rol-perm-head{display:flex;align-items:center;justify-content:space-between;font-size:13px;font-weight:700;color:var(--text);margin:6px 0 10px;padding-top:4px;border-top:1px solid var(--border)}
+.rol-perm-count{font-size:11px;font-weight:600;color:var(--blue);background:var(--blue-bg);padding:2px 10px;border-radius:20px}
+.rol-group{margin-bottom:12px;border:1px solid var(--border);border-radius:10px;overflow:hidden}
+.rol-group-t{font-size:12px;font-weight:700;color:var(--text-secondary);background:var(--bg);padding:7px 12px;border-bottom:1px solid var(--border)}
+.rol-group-items{display:grid;grid-template-columns:1fr 1fr;gap:2px;padding:8px 12px}
+.rol-chk{display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--text);cursor:pointer;padding:3px 0}
+.rol-chk input{cursor:pointer}
+.rol-chk-t{flex:1}
+.rol-chk-c{font-size:10px;color:var(--text-muted)}
+
+.rol-denied{text-align:center;padding:80px 20px;color:#888}
+.rol-denied-icon{font-size:48px;margin-bottom:12px}
+.rol-denied h3{font-size:18px;margin-bottom:8px;color:var(--text)}
+.rol-denied p{color:var(--text-secondary);margin-bottom:16px;font-size:13px}
+.rol-back-link{display:inline-block;padding:8px 16px;border-radius:8px;background:var(--blue-bg);color:var(--blue);font-size:13px;font-weight:600;text-decoration:none;transition:all .2s}
+.rol-back-link:hover{background:var(--blue);color:#fff}
+
+/* ── Responsive ── */
+@@media(max-width:640px){
+    .rol-container{padding:16px 12px}
+    .rol-top{flex-direction:column;align-items:stretch;gap:10px}
+    .rol-top-r{justify-content:space-between}
+    .rol-title{font-size:16px}
+    .rol-grid{grid-template-columns:1fr;gap:10px}
+    .rol-modal-form,.rol-modal-help{margin:0;border-radius:14px;max-width:100%}
+    .rol-row{grid-template-columns:1fr}
+    .rol-group-items{grid-template-columns:1fr}
+}
+</style>

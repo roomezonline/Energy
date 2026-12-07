@@ -2,13 +2,14 @@ using System.Globalization;
 using System.Text;
 using EnergyMonitor.Application.Interfaces;
 using EnergyMonitor.Domain.Interfaces;
+using EnergyMonitor.Domain.Security;
 using EnergyMonitor.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 
 namespace EnergyMonitor.Controllers.V2;
 
-[Authorize(Roles = "SuperAdmin,RegionalAdmin,BillingOperator")]
+[Authorize(Policy = PermissionCodes.BillingView)]
 [ApiController]
 [Route("api/v2/billing")]
 public class BillingController : ControllerBase
@@ -21,6 +22,7 @@ public class BillingController : ControllerBase
     private readonly IEnergySnapshotReader _snapshotReader;
     private readonly IPdfReportService _pdf;
     private readonly ICurrentUserService _currentUser;
+    private readonly ICenterAccess _access;
 
     public BillingController(
         IBillingService billing,
@@ -30,7 +32,8 @@ public class BillingController : ControllerBase
         IDeviceRepository deviceRepo,
         IEnergySnapshotReader snapshotReader,
         IPdfReportService pdf,
-        ICurrentUserService currentUser)
+        ICurrentUserService currentUser,
+        ICenterAccess access)
     {
         _billing = billing;
         _invoices = invoices;
@@ -40,14 +43,16 @@ public class BillingController : ControllerBase
         _snapshotReader = snapshotReader;
         _pdf = pdf;
         _currentUser = currentUser;
+        _access = access;
     }
 
+    [Authorize(Policy = PermissionCodes.BillingManage)]
     [HttpPost("calculate")]
     public async Task<IActionResult> Calculate([FromBody] BillingCalculationRequest request, CancellationToken ct)
     {
         if (request.CenterId == Guid.Empty)
             return BadRequest(new { error = "شناسه مرکز را وارد کنید" });
-        if (!_currentUser.CanAccessCenter(request.CenterId)) return Forbid();
+        if (!await _access.CanAccessCenterAsync(request.CenterId, ct)) return Forbid();
         if (string.IsNullOrEmpty(request.FromDate) || string.IsNullOrEmpty(request.ToDate))
             return BadRequest(new { error = "بازه تاریخ را وارد کنید" });
 
@@ -55,12 +60,13 @@ public class BillingController : ControllerBase
         return Ok(result);
     }
 
+    [Authorize(Policy = PermissionCodes.BillingManage)]
     [HttpPost("save-invoice")]
     public async Task<IActionResult> SaveInvoice([FromBody] SaveInvoiceRequest request, CancellationToken ct)
     {
         if (request.CenterId == Guid.Empty)
             return BadRequest(new { error = "شناسه مرکز را وارد کنید" });
-        if (!_currentUser.CanAccessCenter(request.CenterId)) return Forbid();
+        if (!await _access.CanAccessCenterAsync(request.CenterId, ct)) return Forbid();
 
         var result = await _invoices.SaveInvoiceAsync(request, ct);
         if (!result.Success)
@@ -72,7 +78,7 @@ public class BillingController : ControllerBase
     [HttpGet("invoices/{centerId:guid}")]
     public async Task<IActionResult> GetInvoices(Guid centerId, CancellationToken ct)
     {
-        if (!_currentUser.CanAccessCenter(centerId)) return Forbid();
+        if (!await _access.CanAccessCenterAsync(centerId, ct)) return Forbid();
         var invoices = await _invoiceRepo.GetByCenterAsync(centerId, ct);
         var result = invoices.Select(i => new
         {
@@ -94,12 +100,13 @@ public class BillingController : ControllerBase
         return Ok(result);
     }
 
+    [Authorize(Policy = PermissionCodes.BillingManage)]
     [HttpPost("export-csv")]
     public async Task<IActionResult> ExportCsv([FromBody] BillingCalculationRequest request, CancellationToken ct)
     {
         if (request.CenterId == Guid.Empty)
             return BadRequest(new { error = "شناسه مرکز را وارد کنید" });
-        if (!_currentUser.CanAccessCenter(request.CenterId)) return Forbid();
+        if (!await _access.CanAccessCenterAsync(request.CenterId, ct)) return Forbid();
         if (string.IsNullOrEmpty(request.FromDate) || string.IsNullOrEmpty(request.ToDate))
             return BadRequest(new { error = "بازه تاریخ را وارد کنید" });
 
@@ -142,11 +149,13 @@ public class BillingController : ControllerBase
             $"billing_{request.CenterId:N}_{request.FromDate}_{request.ToDate}.csv");
     }
 
+    [Authorize(Policy = PermissionCodes.BillingManage)]
     [HttpPost("forecast")]
     public async Task<IActionResult> Forecast([FromBody] ForecastRequest request, CancellationToken ct)
     {
         if (request.CenterId == Guid.Empty)
             return BadRequest(new { error = "شناسه مرکز را وارد کنید" });
+        if (!await _access.CanAccessCenterAsync(request.CenterId, ct)) return Forbid();
 
         var center = await _centerRepo.GetByIdAsync(request.CenterId, ct);
         if (center is null)
@@ -187,12 +196,13 @@ public class BillingController : ControllerBase
         });
     }
 
+    [Authorize(Policy = PermissionCodes.BillingManage)]
     [HttpPost("export-pdf")]
     public async Task<IActionResult> ExportPdf([FromBody] BillingCalculationRequest request, CancellationToken ct)
     {
         if (request.CenterId == Guid.Empty)
             return BadRequest(new { error = "شناسه مرکز را وارد کنید" });
-        if (!_currentUser.CanAccessCenter(request.CenterId)) return Forbid();
+        if (!await _access.CanAccessCenterAsync(request.CenterId, ct)) return Forbid();
         if (string.IsNullOrEmpty(request.FromDate) || string.IsNullOrEmpty(request.ToDate))
             return BadRequest(new { error = "بازه تاریخ را وارد کنید" });
 

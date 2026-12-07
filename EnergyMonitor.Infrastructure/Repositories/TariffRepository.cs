@@ -46,4 +46,13 @@ public class TariffRepository : ITariffRepository
             .Where(r => r.Year <= upToYear)
             .OrderByDescending(r => r.Year)
             .FirstOrDefaultAsync(ct);
+
+    public async Task<List<ResidentialTariffBand>> GetResidentialBandsAsync(int year, CancellationToken ct = default)
+        => await _db.Set<ResidentialTariffBand>()
+            .Where(b => b.Year == year)
+            .OrderBy(b => b.RegionCode)
+            .ThenBy(b => b.Season)
+            .ThenBy(b => b.Scenario)
+            .ThenBy(b => b.SortOrder)
+            .ToListAsync(ct);
 }

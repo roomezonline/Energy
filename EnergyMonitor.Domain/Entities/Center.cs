@@ -17,6 +17,10 @@ public class Center
     public decimal? ContractCapacityMW { get; set; }
     public decimal? ConsumptionPatternKWh { get; set; }
 
+    // Official residential region: NORMAL, HOT1, HOT2, HOT3, HOT4.
+    // Null means NORMAL (the default for most of the country).
+    public string? ResidentialRegionCode { get; set; }
+
     public ICollection<User> Users { get; set; } = new List<User>();
     public ICollection<UserCenter> UserCenters { get; set; } = new List<UserCenter>();
     public ICollection<Device> Devices { get; set; } = new List<Device>();

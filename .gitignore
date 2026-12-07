@@ -29,6 +29,7 @@ Thumbs.db
 ## Arduino / PlatformIO build output
 arduino/.pio/
 arduino/energy_monitor/build/
+arduino/energy_monitor_d1/build/
 .pio/
 
 ## Temp / generated files
@@ -56,3 +57,16 @@ EnergyMonitor/wwwroot/uploads/
 ## Server logs (runtime-generated)
 EnergyMonitor/stderr.txt
 EnergyMonitor/stdout.txt
+
+## Production secrets — never commit; publish copies them from disk
+EnergyMonitor/appsettings.Production.json
+appsettings.Production.json
+appsettings.*.local.json
+
+## Publish output / upload bundles
+deploy/
+publish/
+
+## Firmware images and the active-release marker are deployment state, written by the
+## firmware panel on activation (never committed: 1.4 MB binaries + env-specific version).
+EnergyMonitor/wwwroot/firmware/

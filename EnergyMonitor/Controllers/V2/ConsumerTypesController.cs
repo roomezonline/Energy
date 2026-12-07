@@ -5,10 +5,11 @@ using EnergyMonitor.Domain.Enums;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using EnergyMonitor.Domain.Security;
 
 namespace EnergyMonitor.Controllers.V2;
 
-[Authorize(Roles = "SuperAdmin,RegionalAdmin,BillingOperator")]
+[Authorize(Policy = PermissionCodes.BillingView)]
 [ApiController]
 [Route("api/v2/consumer-types")]
 public class ConsumerTypesController : ControllerBase
@@ -31,6 +32,8 @@ public class ConsumerTypesController : ControllerBase
         if (item is null) return NotFound();
         return Ok(item);
     }
+
+    [Authorize(Policy = PermissionCodes.BillingManage)]
 
     [HttpPost]
     public async Task<IActionResult> Create([FromBody] ConsumerTypeRequest dto, CancellationToken ct)
@@ -55,6 +58,8 @@ public class ConsumerTypesController : ControllerBase
         return CreatedAtAction(nameof(Get), new { code = entity.Code }, entity);
     }
 
+    [Authorize(Policy = PermissionCodes.BillingManage)]
+
     [HttpPut("{code}")]
     public async Task<IActionResult> Update(string code, [FromBody] ConsumerTypeRequest dto, CancellationToken ct)
     {
@@ -72,6 +77,8 @@ public class ConsumerTypesController : ControllerBase
         await _db.SaveChangesAsync(ct);
         return Ok(entity);
     }
+
+    [Authorize(Policy = PermissionCodes.BillingManage)]
 
     [HttpDelete("{code}")]
     public async Task<IActionResult> Delete(string code, CancellationToken ct)
@@ -102,6 +109,8 @@ public class ConsumerTypesController : ControllerBase
             SortOrder = t.SortOrder
         }).ToList());
     }
+
+    [Authorize(Policy = PermissionCodes.BillingManage)]
 
     [HttpPut("{code}/tiers/{year}")]
     public async Task<IActionResult> SaveTiers(string code, int year, [FromBody] List<TieredRateDto> tiers, CancellationToken ct)
@@ -173,6 +182,61 @@ public class ConsumerTypesController : ControllerBase
             return StatusCode(500, ex.GetBaseException().Message);
         }
     }
+
+    // ===== Official Residential Tariff Tables =====
+
+    /// <summary>
+    /// The 1405 residential tables, exactly as stored in the database. The panel uses this
+    /// to show the user which region/season/pattern table produced an invoice line.
+    /// </summary>
+    [HttpGet("residential-bands/{year}")]
+    public async Task<IActionResult> GetResidentialBands(int year, CancellationToken ct)
+    {
+        var bands = await _db.ResidentialTariffBands
+            .Where(b => b.Year == year)
+            .OrderBy(b => b.RegionCode)
+            .ThenBy(b => b.Season)
+            .ThenBy(b => b.Scenario)
+            .ThenBy(b => b.SortOrder)
+            .Select(b => new ResidentialBandDto
+            {
+                Id = b.Id,
+                Year = b.Year,
+                RegionCode = b.RegionCode,
+                Season = b.Season,
+                Scenario = b.Scenario,
+                PatternFromKWh = b.PatternFromKWh,
+                PatternToKWh = b.PatternToKWh,
+                BandFromKWh = b.BandFromKWh,
+                BandToKWh = b.BandToKWh,
+                Coefficient = b.Coefficient,
+                TariffFactor = b.TariffFactor,
+                SortOrder = b.SortOrder,
+                SourceDocument = b.SourceDocument,
+                Description = b.Description
+            })
+            .ToListAsync(ct);
+
+        return Ok(bands);
+    }
+}
+
+public class ResidentialBandDto
+{
+    public Guid Id { get; set; }
+    public int Year { get; set; }
+    public string RegionCode { get; set; } = "";
+    public string Season { get; set; } = "";
+    public string Scenario { get; set; } = "";
+    public decimal PatternFromKWh { get; set; }
+    public decimal PatternToKWh { get; set; }
+    public decimal BandFromKWh { get; set; }
+    public decimal BandToKWh { get; set; }
+    public decimal Coefficient { get; set; }
+    public decimal TariffFactor { get; set; }
+    public int SortOrder { get; set; }
+    public string? SourceDocument { get; set; }
+    public string? Description { get; set; }
 }
 
 public class TieredRateDto

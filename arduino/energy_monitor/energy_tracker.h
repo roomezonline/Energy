@@ -30,38 +30,69 @@
 //  count. "delta" is kept for older servers only.
 //
 //  NVS is written at most every NVS_SAVE_INTERVAL_MS (or every
-//  NVS_SAVE_ENERGY_KWH of consumption) to spare the flash. This is safe:
-//  after a reboot the missing increment is reconstructed from the raw PZEM
-//  register, which keeps counting while the ESP32 is off.
+//  NVS_SAVE_ENERGY_KWH of consumption) to spare the flash.
+//
+//  It used to be 15 minutes, on the assumption that the missing increment
+//  could be reconstructed from the raw PZEM register because that register
+//  "keeps counting while the ESP32 is off". That assumption is WRONG on this
+//  board: the PZEM modules are powered from the same 5 V rail as the ESP32,
+//  so a power cut clears their Wh registers too. After a cold boot the meter
+//  reads ~0, the stored state is up to 15 minutes old, and the published
+//  counter silently jumped backwards (0.035 -> 0.001 kWh was observed). The
+//  server keeps a monotonic running sum of deltas, so it kept the energy the
+//  device forgot and the two totals diverged.
+//
+//  Two defences now:
+//    * save every 2 minutes, so at most ~2 minutes of energy can be lost, and
+//    * never let the published counter move backwards on a meter reset.
 // ---------------------------------------------------------------------------
 
-#define NVS_SAVE_INTERVAL_MS   900000UL   // 15 minutes
-#define NVS_SAVE_ENERGY_KWH    5.0        // ...or sooner after this much energy
+#define NVS_SAVE_INTERVAL_MS   120000UL   // 2 minutes
+#define NVS_SAVE_ENERGY_KWH    0.05       // ...or sooner after this much energy
+#define NVS_RETRY_MS           15000UL    // retry a failed write after 15 s
 
 class EnergyTracker {
 public:
     void begin() {
         Preferences p;
         p.begin("energy", true);
-        for (int i = 0; i < 3; i++) {
-            _pub[i]  = p.getDouble(("c" + String(i)).c_str(), 0);   // published (calibrated) counter
-            _raw[i]  = p.getDouble(("r" + String(i)).c_str(), -1);  // last raw PZEM register (-1 = unknown)
-            _init[i] = p.getBool(("f" + String(i)).c_str(), false);
-            _d0[i]   = p.getDouble(("d0" + String(i)).c_str(), 0);
-            _m0[i]   = p.getDouble(("m0" + String(i)).c_str(), 0);
-            _y0[i]   = p.getDouble(("y0" + String(i)).c_str(), 0);
-            _pkA[i]  = p.getFloat(("pA" + String(i)).c_str(), 0);
-            _pkW[i]  = p.getFloat(("pW" + String(i)).c_str(), 0);
+
+        // The whole counter state lives in one NVS blob so a power loss can never leave the
+        // raw baseline and the published counter from two different saves. Writing them as
+        // separate keys (the old layout) meant a crash between "publish += x" and
+        // "raw = new" made the next boot count x a second time — a silent double bill.
+        _PersistState st;
+        size_t got = p.getBytes("state", &st, sizeof(st));
+        bool loaded = got == sizeof(st) && st.magic == PERSIST_MAGIC &&
+                      st.version == 1 && st.bytes == (uint16_t)sizeof(st) && _sane(st);
+
+        if (loaded) {
+            _loadFrom(st);
+            LOGD("[TRACKER] loaded atomic state from NVS");
+        } else {
+            _loadLegacy(p);
+            LOGD("[TRACKER] loaded legacy NVS keys (will be migrated on the next save)");
         }
-        _lastDay    = p.getInt("lD", 0);
-        _lastMonth  = p.getInt("lM", 0);
-        _lastYear   = p.getInt("lY", 0);
-        _nvsWearCnt = p.getULong("wear", 0);
+
+        _nvsWearCnt = loaded ? st.wear : p.getULong("wear", 0);
         p.end();
 
         _lastSave = millis();
         LOGF("[TRACKER] loaded from NVS (wear count: %lu)\n", _nvsWearCnt);
         _checkNvsWear();
+
+        // Persist immediately after a legacy load: from now on the atomic blob is the only
+        // source of truth, and it survives the next unexpected reboot intact.
+        //
+        // IMPORTANT: only migrate when the legacy keys actually carry state. Writing an
+        // all-zero blob after a *failed read* used to destroy a perfectly good counter,
+        // which is exactly how "today" jumped back to zero after a reboot.
+        if (!loaded) {
+            bool legacyHasState = false;
+            for (int i = 0; i < 3; i++)
+                if (_init[i] || _pub[i] > 0.0005) legacyHasState = true;
+            if (legacyHasState) _save();
+        }
     }
 
     /// Feed one raw PZEM reading. Only call with a reading that was actually
@@ -76,26 +107,35 @@ public:
 
         // First ever valid reading for this phase -> adopt it as the baseline.
         if (!_init[phase])
-            return _adopt(phase, val, keepPublished: false);
+            return _adopt(phase, val, false);
 
         // Published/raw baseline was cleared (web reset) or is unknown (firmware
         // upgraded from the old delta-based tracker). Adopt the meter value.
         if (_raw[phase] < 0)
-            return _adopt(phase, val, keepPublished: true);
+            return _adopt(phase, val, true);
 
         const double prevRaw = _raw[phase];
 
         if (val < prevRaw) {
             const double drop = prevRaw - val;
-            if (drop > prevRaw * 0.5 && drop > 1.0) {
-                // Genuine meter reset / module swap (CRC-valid frame with a much
-                // smaller value). Keep the published counter where it is and
-                // restart counting from the new raw register.
-                LOGF("[TRACKER] Phase %c: meter reset (drop=%.3f kWh), rebasing raw baseline\n",
-                     'A' + phase, drop);
+
+            // A PZEM whose supply was cut restarts its Wh register at zero, so the
+            // first reading after a cold boot is ~0 while the stored baseline is
+            // whatever it was. A genuine meter reset / module swap also lands at
+            // ~0. Measurement noise, by contrast, is a one- or two-Wh tick right
+            // next to the old value. Separate the two: a reset only rebases the
+            // raw baseline, it must NEVER drag the published counter backwards,
+            // because that counter is the lifetime total the server already
+            // stored (a backwards step there is what made the device's total
+            // disagree with the dashboard).
+            const bool nearZero = (val <= 0.005 && prevRaw > 0.005);
+            if (nearZero || drop > 0.05) {
+                LOGF("[TRACKER] Phase %c: meter reset (raw %.3f -> %.3f kWh, -%.3f); "
+                     "keeping published %.3f kWh so the counter never moves backwards\n",
+                     'A' + phase, prevRaw, val, drop, _pub[phase]);
                 _raw[phase] = val;
                 _dirtyRaw[phase] = true;
-                _save();
+                _save();   // persist the new baseline before anything else can fail
                 return true;
             }
             // Small backwards tick = PZEM measurement noise; ignore.
@@ -137,7 +177,8 @@ public:
         _rolloverCheck();
 
         if (_unsavedKWh >= NVS_SAVE_ENERGY_KWH ||
-            millis() - _lastSave >= NVS_SAVE_INTERVAL_MS)
+            millis() - _lastSave >= NVS_SAVE_INTERVAL_MS ||
+            (_saveRetry && (long)(millis() - _retryAt) >= 0))
             _save();
 
         return true;
@@ -236,6 +277,9 @@ private:
     int    _lastMonth = 0;
     int    _lastYear  = 0;
     unsigned long _lastSave = 0;
+    bool          _saveRetry = false;   // last _save() failed; retry soon
+    unsigned long _retryAt = 0;
+    unsigned long _retryDelay = NVS_RETRY_MS;  // doubles per failure, capped at 2 min
     double _unsavedKWh = 0;
 
     // Per-key dirty flags (NVS wear reduction)
@@ -253,6 +297,104 @@ private:
     unsigned long _nvsWearCnt = 0;
     unsigned long _nvsFailCnt = 0;
     unsigned long _lastWarn = 0;
+
+    // ---- Atomic persisted state ------------------------------------------------
+    static const uint32_t PERSIST_MAGIC = 0x45545231UL;  // 'ETR1'
+
+    struct _PersistState {
+        uint32_t magic;
+        uint16_t version;
+        uint16_t bytes;
+        double   pub[3];
+        double   raw[3];
+        double   d0[3];
+        double   m0[3];
+        double   y0[3];
+        float    pkA[3];
+        float    pkW[3];
+        uint8_t  init[3];
+        uint8_t  pad[5];
+        int32_t  lastDay;
+        int32_t  lastMonth;
+        int32_t  lastYear;
+        uint32_t wear;
+    };
+
+    static bool _finite(double v) { return !isnan(v) && !isinf(v); }
+
+    /// Rejects a blob that is structurally valid but numerically impossible: a random or
+    /// half-written NVS page must not become a counter baseline.
+    static bool _sane(const _PersistState& st) {
+        for (int i = 0; i < 3; i++) {
+            if (!_finite(st.pub[i]) || st.pub[i] < -1.0 || st.pub[i] > 1.0e7) return false;
+            if (!_finite(st.raw[i]) || st.raw[i] < -1.0 || st.raw[i] > 1.0e8) return false;
+            if (!_finite(st.d0[i])  || st.d0[i]  < -1.0 || st.d0[i]  > 1.0e7) return false;
+            if (!_finite(st.m0[i])  || st.m0[i]  < -1.0 || st.m0[i]  > 1.0e7) return false;
+            if (!_finite(st.y0[i])  || st.y0[i]  < -1.0 || st.y0[i]  > 1.0e7) return false;
+            if (!_finite(st.pkA[i]) || st.pkA[i] < 0) return false;
+            if (!_finite(st.pkW[i]) || st.pkW[i] < 0) return false;
+        }
+        return true;
+    }
+
+    void _fill(_PersistState& st) const {
+        st = _PersistState();
+        for (int i = 0; i < 3; i++) {
+            st.pub[i] = _pub[i];
+            st.raw[i] = _raw[i];
+            st.d0[i]  = _d0[i];
+            st.m0[i]  = _m0[i];
+            st.y0[i]  = _y0[i];
+            st.pkA[i] = _pkA[i];
+            st.pkW[i] = _pkW[i];
+            st.init[i] = _init[i] ? 1 : 0;
+        }
+        st.lastDay = _lastDay;
+        st.lastMonth = _lastMonth;
+        st.lastYear = _lastYear;
+    }
+
+    void _loadFrom(const _PersistState& st) {
+        for (int i = 0; i < 3; i++) {
+            _pub[i]  = st.pub[i];
+            _raw[i]  = st.raw[i];
+            _d0[i]   = st.d0[i];
+            _m0[i]   = st.m0[i];
+            _y0[i]   = st.y0[i];
+            _pkA[i]  = st.pkA[i];
+            _pkW[i]  = st.pkW[i];
+            _init[i] = st.init[i] != 0;
+        }
+        _lastDay = st.lastDay;
+        _lastMonth = st.lastMonth;
+        _lastYear = st.lastYear;
+    }
+
+    /// One-time migration from the pre-2026 key layout (c0/r0/f0/...).
+    void _loadLegacy(Preferences& p) {
+        for (int i = 0; i < 3; i++) {
+            _pub[i]  = p.getDouble(("c" + String(i)).c_str(), 0);
+            _raw[i]  = p.getDouble(("r" + String(i)).c_str(), -1);
+            _init[i] = p.getBool(("f" + String(i)).c_str(), false);
+            _d0[i]   = p.getDouble(("d0" + String(i)).c_str(), 0);
+            _m0[i]   = p.getDouble(("m0" + String(i)).c_str(), 0);
+            _y0[i]   = p.getDouble(("y0" + String(i)).c_str(), 0);
+            _pkA[i]  = p.getFloat(("pA" + String(i)).c_str(), 0);
+            _pkW[i]  = p.getFloat(("pW" + String(i)).c_str(), 0);
+        }
+        _lastDay   = p.getInt("lD", 0);
+        _lastMonth = p.getInt("lM", 0);
+        _lastYear  = p.getInt("lY", 0);
+    }
+
+    void _clearDirty() {
+        for (int i = 0; i < 3; i++) {
+            _dirtyPub[i] = _dirtyRaw[i] = _dirtyInit[i] = false;
+            _dirtyD0[i] = _dirtyM0[i] = _dirtyY0[i] = false;
+            _dirtyPkA[i] = _dirtyPkW[i] = false;
+        }
+        _dirtyDay = _dirtyMonth = _dirtyYear = false;
+    }
 
     /// Apply the voltage-independent energy calibration factor to an increment.
     /// The factor is loaded from the server config; defend against garbage.
@@ -306,11 +448,16 @@ private:
         bool changed = false;
 
         if (d != _lastDay) {
-            for (int i = 0; i < 3; i++) {
-                _d0[i] = _pub[i];
-                _pkA[i] = 0;
-                _pkW[i] = 0;
-                _dirtyD0[i] = _dirtyPkA[i] = _dirtyPkW[i] = true;
+            // Never treat the very first valid clock (lastDay == 0) as a new day:
+            // after a reboot the clock is unknown until the first publish, and the
+            // old code zeroed today/month/year at that moment.
+            if (_lastDay != 0) {
+                for (int i = 0; i < 3; i++) {
+                    _d0[i] = _pub[i];
+                    _pkA[i] = 0;
+                    _pkW[i] = 0;
+                    _dirtyD0[i] = _dirtyPkA[i] = _dirtyPkW[i] = true;
+                }
             }
             _lastDay = d;
             _dirtyDay = true;
@@ -341,36 +488,61 @@ private:
     }
 
     void _save() {
+        _PersistState st;
+        _fill(st);
+        st.magic = PERSIST_MAGIC;
+        st.version = 1;
+        st.bytes = (uint16_t)sizeof(st);
+        st.wear = (uint32_t)_nvsWearCnt;
+
         Preferences p;
         p.begin("energy", false);
-        bool wrote = false;
-        // Preferences returns false on write failure (nvs_set_* / nvs_commit fail,
-        // e.g. partition full). Failed writes keep the dirty flag and are retried
-        // on the next _save(), so a stale baseline is never silently accepted.
-        for (int i = 0; i < 3; i++) {
-            if (_dirtyPub[i])  { if (p.putDouble(("c" + String(i)).c_str(),  _pub[i]))  { _dirtyPub[i]  = false; wrote = true; } else _nvsFailCnt++; }
-            if (_dirtyRaw[i])  { if (p.putDouble(("r" + String(i)).c_str(),  _raw[i]))  { _dirtyRaw[i]  = false; wrote = true; } else _nvsFailCnt++; }
-            if (_dirtyInit[i]) { if (p.putBool(("f" + String(i)).c_str(),   _init[i])) { _dirtyInit[i] = false; wrote = true; } else _nvsFailCnt++; }
-            if (_dirtyD0[i])   { if (p.putDouble(("d0" + String(i)).c_str(), _d0[i]))   { _dirtyD0[i]   = false; wrote = true; } else _nvsFailCnt++; }
-            if (_dirtyM0[i])   { if (p.putDouble(("m0" + String(i)).c_str(), _m0[i]))   { _dirtyM0[i]   = false; wrote = true; } else _nvsFailCnt++; }
-            if (_dirtyY0[i])   { if (p.putDouble(("y0" + String(i)).c_str(), _y0[i]))   { _dirtyY0[i]   = false; wrote = true; } else _nvsFailCnt++; }
-            if (_dirtyPkA[i])  { if (p.putFloat(("pA" + String(i)).c_str(),  _pkA[i]))  { _dirtyPkA[i]  = false; wrote = true; } else _nvsFailCnt++; }
-            if (_dirtyPkW[i])  { if (p.putFloat(("pW" + String(i)).c_str(),  _pkW[i]))  { _dirtyPkW[i]  = false; wrote = true; } else _nvsFailCnt++; }
+        // One key, one atomic NVS write: either the whole state (raw + published + period
+        // baselines) is stored, or none of it is. Failed writes retry on the next _save().
+        size_t wrote = p.putBytes("state", &st, sizeof(st));
+        if (wrote != sizeof(st)) {
+            // One immediate retry: a single transient NVS error must not cost two
+            // minutes of energy (or, worse, leave the state unsaved across a reboot).
+            wrote = p.putBytes("state", &st, sizeof(st));
         }
-        if (_dirtyDay)   { if (p.putInt("lD", _lastDay))   { _dirtyDay   = false; wrote = true; } else _nvsFailCnt++; }
-        if (_dirtyMonth) { if (p.putInt("lM", _lastMonth)) { _dirtyMonth = false; wrote = true; } else _nvsFailCnt++; }
-        if (_dirtyYear)  { if (p.putInt("lY", _lastYear))  { _dirtyYear  = false; wrote = true; } else _nvsFailCnt++; }
-        if (wrote) {
+        if (wrote == sizeof(st)) {
+            if (_nvsFailCnt > 0) {
+                LOGF("[TRACKER] NVS write recovered after %lu failed attempt(s)\n", _nvsFailCnt);
+                _nvsFailCnt = 0;
+            }
+            _saveRetry = false;
+            _retryDelay = NVS_RETRY_MS;
             _nvsWearCnt++;
-            if (p.putULong("wear", _nvsWearCnt)) _checkNvsWear();
+            p.putULong("wear", _nvsWearCnt);
+            _clearDirty();
+            _unsavedKWh = 0;
+            _checkNvsWear();
+        } else {
+            // A failed write never touches the live counters: _pub/_raw/_pending live in
+            // RAM and stay correct. It only means the last good blob is still on flash, so
+            // a power loss rolls the persisted state back by the un-saved interval. Both
+            // halves of the state (raw + published) are in the same blob, so they always
+            // roll back together - the server therefore sees a backwards jump, which
+            // EnergyDeltaEngine.CumulativeDelta answers with 0 (never a fake spike).
+            // Retry soon, but back off if the failure persists: a transient error is fixed
+            // within 15 s, while a permanently broken/full NVS settles at the normal
+            // 2-minute budget instead of hammering the flash every 15 s (the 9.10 lesson:
+            // write storms are what kill the NVS, not the energy counter itself).
+            _nvsFailCnt++;
+            _saveRetry = true;
+            unsigned long wait = _retryDelay;
+            _retryAt = millis() + wait;
+            _retryDelay = (wait * 2 > NVS_SAVE_INTERVAL_MS) ? NVS_SAVE_INTERVAL_MS : wait * 2;
+            if (millis() - _lastWarn > 60000) {
+                _lastWarn = millis();
+                LOGF("[TRACKER] *** NVS write failed (%lu consecutive) - retrying in %lus ***\n",
+                     _nvsFailCnt, (unsigned long)(wait / 1000));
+            }
         }
         p.end();
+
         _lastSave = millis();
-        _unsavedKWh = 0;
-        if (_nvsFailCnt > 0 && millis() - _lastWarn > 60000) {
-            _lastWarn = millis();
-            LOGF("[TRACKER] *** NVS write failures: %lu total (retrying) ***\n", _nvsFailCnt);
-        }
+        if (!_saveRetry) _unsavedKWh = 0;
     }
 
     void _checkNvsWear() {

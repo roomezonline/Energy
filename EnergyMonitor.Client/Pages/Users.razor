@@ -1,12 +1,13 @@
 @page "/users"
 @using System.Net.Http.Json
+@using EnergyMonitor.Domain.Security
 @inject HttpClient Http
 @inject IJSRuntime JS
 @inject NavigationManager Nav
 @inject AuthService Auth
 @inject ToastService Toast
 
-@if (Auth.CurrentUser?.Role == "SuperAdmin")
+@if (Auth.HasPermission(PermissionCodes.UserManage))
 {
 <div class="usr-container">
     <div class="usr-top">
@@ -19,10 +20,45 @@
             }
         </div>
         <div class="usr-top-r">
+            @if (Auth.HasPermission(PermissionCodes.RoleManage))
+            {
+                <a class="usr-btn usr-btn-roles" href="/roles" title="تعریف نقش و سطح دسترسی">🛡️ نقش‌ها</a>
+            }
             <button class="usr-btn usr-btn-help" @onclick="() => _showHelp = true" title="راهنما">❓</button>
             <button class="usr-btn usr-btn-add" @onclick="OpenCreate">+ کاربر جدید</button>
         </div>
     </div>
+
+    @if (!_loading && _users.Count > 0)
+    {
+        <div class="usr-tools">
+            <div class="usr-search">
+                <span class="usr-search-ico">🔍</span>
+                <input class="usr-search-in" type="search" placeholder="جستجوی نام کاربری، نام، نقش یا مرکز…"
+                       @bind="_search" @bind:event="oninput" />
+                @if (_search.Length > 0)
+                {
+                    <button type="button" class="usr-search-x" @onclick="ClearSearch" title="پاک کردن جستجو">×</button>
+                }
+            </div>
+
+            @if (_centers.Count > 1)
+            {
+                <div class="usr-filters" role="group" aria-label="فیلتر مرکز">
+                    <button type="button" class="usr-filter @(_centerFilter is null ? "on" : "")" @onclick="() => SetCenterFilter(null)">
+                        همه مراکز <span class="usr-filter-n">@_users.Count</span>
+                    </button>
+                    @foreach (var c in _centers)
+                    {
+                        var count = _users.Count(u => u.CenterId == c.Id || u.CenterIds.Contains(c.Id));
+                        <button type="button" class="usr-filter @(_centerFilter == c.Id ? "on" : "")" @onclick="() => SetCenterFilter(c.Id)">
+                            @c.Name <span class="usr-filter-n">@count</span>
+                        </button>
+                    }
+                </div>
+            }
+        </div>
+    }
 
     @if (_loading)
     {
@@ -36,17 +72,26 @@
             <div class="usr-empty-d">روی «+ کاربر جدید» کلیک کنید تا اولین کاربر را اضافه کنید.</div>
         </div>
     }
+    else if (_users.Count > 0 && FilteredUsers.Count == 0)
+    {
+        <div class="usr-empty">
+            <div class="usr-empty-icon">🔎</div>
+            <div class="usr-empty-t">کاربری با این فیلترها پیدا نشد</div>
+            <div class="usr-empty-d">عبارت جستجو یا مرکز دیگری را امتحان کنید.</div>
+            <button class="usr-btn usr-btn-add" @onclick="ClearFilters">پاک کردن فیلترها</button>
+        </div>
+    }
     else
     {
         <div class="usr-grid">
-            @foreach (var u in _users)
+            @foreach (var u in FilteredUsers)
             {
                 <div class="usr-card @(u.IsActive ? "usr-card--on" : "usr-card--off")">
                     <div class="usr-card-bar"></div>
                     <div class="usr-card-body">
                         <div class="usr-card-top">
                             <div class="usr-card-avatar">@u.Username[..1].ToUpper()</div>
-                            <span class="usr-card-badge usr-role-@u.Role">@u.Role</span>
+                            <span class="usr-card-badge usr-role-@u.Role">@(string.IsNullOrEmpty(u.RoleName) ? u.Role : u.RoleName)</span>
                         </div>
                         <div class="usr-card-name">@u.FullName</div>
                         <div class="usr-card-uname">@@@u.Username</div>
@@ -98,12 +143,12 @@
                 <button class="usr-mh-x" @onclick="() => _showHelp = false">&times;</button>
             </div>
             <div class="usr-mb">
-                <p class="usr-mb-intro"><strong>کاربران سیستم</strong> می‌توانند نقش‌های مختلفی داشته باشند. فقط سوپرادمین می‌تواند کاربران را مدیریت کند.</p>
-                <div class="usr-mb-step"><span class="usr-step-n">۱</span><span>نام کاربری، ایمیل و نقش کاربر را وارد کنید.</span></div>
+                <p class="usr-mb-intro"><strong>کاربران سیستم</strong> می‌توانند نقش‌های مختلفی داشته باشند. سوپرادمین همه کاربران را مدیریت می‌کند و مدیر هر مرکز فقط کاربران مرکز خودش را.</p>
+                <div class="usr-mb-step"><span class="usr-step-n">۱</span><span>نام کاربری، نام کامل و نقش کاربر را وارد کنید.</span></div>
                 <div class="usr-mb-step"><span class="usr-step-n">۲</span><span>رمز عبور موقت برای کاربر تنظیم کنید.</span></div>
-                <div class="usr-mb-step"><span class="usr-step-n">۳</span><span>کاربر می‌تواند رمز خود را بعداً تغییر دهد.</span></div>
-                <div class="usr-mb-tip">💡 نقش‌های مختلف سطح دسترسی متفاوتی در سامانه دارند.</div>
-                <div class="usr-mb-warn">⚠️ فقط سوپرادمین می‌تواند کاربران را مدیریت کند.</div>
+                <div class="usr-mb-step"><span class="usr-step-n">۳</span><span>کاربر فقط دستگاه‌ها و بخش‌های مجاز نقش خودش را می‌بیند.</span></div>
+                <div class="usr-mb-tip">💡 هر کاربر دقیقاً به یک مرکز وصل می‌شود؛ نقش‌های سراسری بدون مرکز هستند.</div>
+                <div class="usr-mb-warn">⚠️ نمی‌توانید نقشی هم‌رده یا بالاتر از نقش خودتان واگذار کنید.</div>
             </div>
             <div class="usr-mf">
                 <button class="usr-btn usr-btn-help" @onclick="() => _showHelp = false">متوجه شدم</button>
@@ -137,25 +182,30 @@
                 <div class="usr-fg">
                     <label class="usr-fl">نقش</label>
                     <select @bind="_role" class="usr-fi">
-                        <option value="Operator">اپراتور</option>
-                        <option value="Viewer">بیننده</option>
-                        <option value="Admin">مدیر مرکز</option>
-                        <option value="SuperAdmin">مدیر کل</option>
-                        <option value="RegionalAdmin">مدیر منطقه</option>
-                        <option value="BillingOperator">اپراتور صورتحساب</option>
+                        @foreach (var r in _roles)
+                        {
+                            <option value="@r.Code">@r.Name</option>
+                        }
                     </select>
+                    <div class="usr-fh">فقط نقش‌های پایین‌تر از نقش خودتان قابل انتخاب است.</div>
                 </div>
                 <div class="usr-fg">
-                    <label class="usr-fl">مراکز</label>
-                    <div class="usr-chk-group">
-                        @foreach (var c in _centers)
-                        {
-                            <label class="usr-chk-item">
-                                <input type="checkbox" checked="@_centerIds.Contains(c.Id)" @onchange="(e) => ToggleCenter(c.Id, (bool)(e.Value ?? false))" />
-                                <span>@c.Name (@c.Code)</span>
-                            </label>
-                        }
-                    </div>
+                    <label class="usr-fl">مرکز</label>
+                    @if (_isSuperAdmin)
+                    {
+                        <select @bind="_centerId" class="usr-fi">
+                            <option value="">— بدون مرکز (نقش سراسری) —</option>
+                            @foreach (var c in _centers)
+                            {
+                                <option value="@c.Id">@c.Name (@c.Code)</option>
+                            }
+                        </select>
+                    }
+                    else
+                    {
+                        <input class="usr-fi" value="@OwnCenterLabel" disabled />
+                        <div class="usr-fh">کاربران مرکز شما به‌طور خودکار به همین مرکز وصل می‌شوند.</div>
+                    }
                 </div>
                 <div class="usr-fg">
                     <label class="usr-fl">وضعیت</label>
@@ -179,7 +229,7 @@ else
     <div class="usr-denied">
         <div class="usr-denied-icon">🔒</div>
         <h3>دسترسی محدود</h3>
-        <p>فقط مدیران کل می‌توانند به این بخش دسترسی داشته باشند.</p>
+        <p>برای مدیریت کاربران باید مجوز «مدیریت کاربران» داشته باشید.</p>
         <a href="/dashboard" class="usr-back-link">← بازگشت به داشبورد</a>
     </div>
 }
@@ -187,16 +237,79 @@ else
 @code {
     private List<UserItem> _users = new();
     private List<CenterOption> _centers = new();
+    private List<RoleOption> _roles = new();
     private Dictionary<Guid, string> _centerNames = new();
     private bool _loading = true, _saving, _showModal, _showHelp;
     private Guid _editingId = Guid.Empty;
     private string _username = "", _password = "", _fullName = "", _role = "Operator";
-    private HashSet<Guid> _centerIds = new();
+    private Guid? _centerId;
     private bool _isActive = true;
+    private Guid? _centerFilter;
+    private string _search = "";
+
+    private bool _isSuperAdmin => Auth.IsInRole("SuperAdmin");
+    private string OwnCenterLabel =>
+        _centerNames.GetValueOrDefault(Auth.CurrentUser?.CenterId ?? Guid.Empty, "مرکز شما");
+
+    private List<UserItem> FilteredUsers
+    {
+        get
+        {
+            IEnumerable<UserItem> query = _users;
+
+            if (_centerFilter is Guid centerId)
+                query = query.Where(u => u.CenterId == centerId || u.CenterIds.Contains(centerId));
+
+            var term = _search.Trim();
+            if (term.Length > 0)
+            {
+                query = query.Where(u =>
+                    Contains(u.Username, term) ||
+                    Contains(u.FullName, term) ||
+                    Contains(u.RoleName, term) ||
+                    Contains(u.Role, term) ||
+                    MatchesCenter(u, term));
+            }
+
+            return query.ToList();
+        }
+    }
+
+    private bool MatchesCenter(UserItem user, string term)
+    {
+        var ids = user.CenterIds.Count > 0
+            ? user.CenterIds
+            : user.CenterId is Guid cid ? new List<Guid> { cid } : new List<Guid>();
+
+        return ids.Any(id => _centerNames.TryGetValue(id, out var name)
+                             && name.Contains(term, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static bool Contains(string? value, string term)
+        => !string.IsNullOrEmpty(value) && value.Contains(term, StringComparison.OrdinalIgnoreCase);
+
+    private void SetCenterFilter(Guid? centerId)
+    {
+        _centerFilter = centerId;
+        StateHasChanged();
+    }
+
+    private void ClearSearch()
+    {
+        _search = "";
+        StateHasChanged();
+    }
+
+    private void ClearFilters()
+    {
+        _search = "";
+        _centerFilter = null;
+        StateHasChanged();
+    }
 
     protected override async Task OnInitializedAsync()
     {
-        if (Auth.CurrentUser?.Role == "SuperAdmin") await Load();
+        if (Auth.HasPermission(PermissionCodes.UserManage)) await Load();
     }
 
     private async Task Load()
@@ -208,27 +321,29 @@ else
             var centers = await Http.GetFromJsonAsync<List<CenterOption>>("api/v2/centers") ?? new();
             _centers = centers.Where(c => c.IsActive).ToList();
             _centerNames = centers.ToDictionary(c => c.Id, c => c.Name ?? "");
+            _roles = await Http.GetFromJsonAsync<List<RoleOption>>("api/v2/roles/assignable") ?? new();
+            if (!_roles.Any(r => r.Code == _role) && _roles.Count > 0)
+                _role = _roles.First(r => r.IsCenterScoped).Code;
         }
         catch { Toast.ShowError("خطا در دریافت اطلاعات"); }
         _loading = false; StateHasChanged();
     }
 
-    private void ToggleCenter(Guid id, bool selected)
-    {
-        if (selected) _centerIds.Add(id); else _centerIds.Remove(id);
-    }
-
     private void OpenCreate()
     {
         _editingId = Guid.Empty; _username = ""; _password = ""; _fullName = "";
-        _role = "Operator"; _centerIds = new(); _isActive = true;
+        _role = _roles.FirstOrDefault(r => r.IsCenterScoped)?.Code ?? "Operator";
+        _centerId = _isSuperAdmin ? null : (Auth.CurrentUser?.CenterId);
+        _isActive = true;
         _showModal = true;
     }
 
     private void OpenEdit(UserItem u)
     {
         _editingId = u.Id; _username = u.Username; _password = ""; _fullName = u.FullName ?? "";
-        _role = u.Role; _centerIds = new(u.CenterIds); _isActive = u.IsActive;
+        _role = u.Role;
+        _centerId = u.CenterId ?? u.CenterIds.FirstOrDefault();
+        _isActive = u.IsActive;
         _showModal = true;
     }
 
@@ -242,15 +357,15 @@ else
         _saving = true; StateHasChanged();
         try
         {
-            var cids = _centerIds.ToList();
+            var centerId = _isSuperAdmin ? _centerId : (Auth.CurrentUser?.CenterId);
             var body = new
             {
                 username = _username.Trim(),
                 password = _password,
                 fullName = _fullName.Trim(),
                 role = _role,
-                centerId = cids.Count > 0 ? cids[0] : (Guid?)null,
-                centerIds = cids,
+                centerId,
+                centerIds = centerId.HasValue ? new List<Guid> { centerId.Value } : new List<Guid>(),
                 isActive = _isActive
             };
 
@@ -289,11 +404,21 @@ else
         public string Username { get; set; } = "";
         public string? FullName { get; set; }
         public string Role { get; set; } = "";
+        public string? RoleName { get; set; }
         public Guid? CenterId { get; set; }
         public List<Guid> CenterIds { get; set; } = new();
         public bool IsActive { get; set; }
         public DateTime? LastLoginAt { get; set; }
         public DateTime CreatedAt { get; set; }
+    }
+
+    public class RoleOption
+    {
+        public Guid Id { get; set; }
+        public string Code { get; set; } = "";
+        public string Name { get; set; } = "";
+        public int Rank { get; set; }
+        public bool IsCenterScoped { get; set; }
     }
 
     public class CenterOption
@@ -324,6 +449,23 @@ else
 .usr-btn-add:hover{box-shadow:var(--shadow-blue);transform:translateY(-1px)}
 .usr-btn-help{background:var(--bg);color:var(--text-secondary);border:1px solid var(--border);padding:10px 12px}
 .usr-btn-help:hover{background:var(--bg-alt);color:var(--text)}
+.usr-btn-roles{background:rgba(139,92,246,.1);color:var(--purple);border:1px solid rgba(139,92,246,.25)}
+.usr-btn-roles:hover{background:var(--purple);color:#fff}
+.usr-tools{display:flex;align-items:center;gap:10px;margin:-10px 0 16px;flex-wrap:wrap}
+.usr-search{position:relative;display:flex;align-items:center;flex:1;min-width:220px;background:var(--bg-card);border:1px solid var(--border);border-radius:10px;transition:border-color .2s,box-shadow .2s}
+.usr-search:focus-within{border-color:var(--blue-light);box-shadow:0 0 0 3px rgba(59,130,246,.1)}
+.usr-search-ico{position:absolute;right:11px;font-size:13px;opacity:.55;pointer-events:none}
+.usr-search-in{width:100%;border:none;outline:none;background:transparent;font-family:var(--font);font-size:13px;color:var(--text);padding:9px 34px 9px 32px;border-radius:10px}
+.usr-search-in::placeholder{color:var(--text-muted);font-size:12px}
+.usr-search-x{position:absolute;left:6px;width:22px;height:22px;border:none;border-radius:6px;background:var(--bg);color:var(--text-secondary);font-size:15px;line-height:1;cursor:pointer}
+.usr-search-x:hover{background:var(--red-bg);color:var(--red)}
+.usr-filters{display:flex;align-items:center;gap:6px;flex-wrap:nowrap;overflow-x:auto;max-width:100%;padding-bottom:2px;scrollbar-width:none}
+.usr-filters::-webkit-scrollbar{display:none}
+.usr-filter{display:inline-flex;align-items:center;gap:6px;padding:7px 12px;border-radius:20px;border:1px solid var(--border);background:var(--bg-card);color:var(--text-secondary);font-family:var(--font);font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap;flex-shrink:0;transition:all .2s}
+.usr-filter:hover{border-color:var(--blue-light);color:var(--text)}
+.usr-filter.on{background:var(--blue-bg);border-color:rgba(59,130,246,.35);color:var(--blue)}
+.usr-filter-n{font-size:10px;font-weight:700;min-width:18px;text-align:center;padding:1px 5px;border-radius:10px;background:var(--bg);color:var(--text-secondary)}
+.usr-filter.on .usr-filter-n{background:rgba(59,130,246,.15);color:var(--blue)}
 .usr-btn-cancel{background:var(--bg);color:var(--text-secondary);border:1px solid var(--border)}
 .usr-btn-cancel:hover{background:var(--bg-alt)}
 .usr-btn-save{background:var(--grad-blue);color:#fff}
@@ -352,7 +494,7 @@ else
 .usr-card-body{padding:16px 16px 12px;flex:1}
 .usr-card-top{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
 .usr-card-avatar{width:44px;height:44px;border-radius:12px;background:var(--grad-blue);color:#fff;display:flex;align-items:center;justify-content:center;font-size:18px;font-weight:800;flex-shrink:0}
-.usr-card-badge{font-size:10px;font-weight:700;padding:3px 10px;border-radius:20px;white-space:nowrap;text-transform:uppercase;letter-spacing:.3px}
+.usr-card-badge{font-size:10px;font-weight:700;padding:3px 10px;border-radius:20px;white-space:nowrap;text-transform:uppercase;letter-spacing:.3px;background:var(--blue-bg);color:var(--blue);border:1px solid var(--border)}
 .usr-role-SuperAdmin{background:#fef2f2;color:#dc2626;border:1px solid #fecaca}
 .usr-role-Admin{background:#eef2ff;color:#4361ee;border:1px solid #c7d2fe}
 .usr-role-Operator{background:#f0fdf4;color:#16a34a;border:1px solid #bbf7d0}
@@ -402,6 +544,7 @@ else
 .usr-fg{margin-bottom:16px}
 .usr-fg:last-child{margin-bottom:0}
 .usr-fl{display:block;font-size:12px;font-weight:600;color:var(--text-secondary);margin-bottom:5px}
+.usr-fh{font-size:11px;color:var(--text-muted);margin-top:5px;line-height:1.6}
 .usr-fi{width:100%;padding:10px 14px;border:1px solid var(--border);border-radius:10px;background:var(--bg-card);color:var(--text);font-size:13px;outline:none;transition:border-color .2s,box-shadow .2s;font-family:var(--font)}
 .usr-fi:focus{border-color:var(--blue);box-shadow:0 0 0 3px var(--blue-glow)}
 .usr-fi::placeholder{color:var(--text-muted)}

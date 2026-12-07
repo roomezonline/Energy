@@ -13,8 +13,8 @@ public:
         _localMode = _prefs.getUChar("localMode", 0) ? true : false;
         _phaseCount = _prefs.getUChar("phaseCount", 3);
         _publishIntervalMs = _prefs.getInt("publishMs", PUBLISH_INTERVAL_MS);
-        _overVoltageThreshold = _prefs.getFloat("ovThresh", 253.0);
-        _underVoltageThreshold = _prefs.getFloat("uvThresh", 207.0);
+        _overVoltageThreshold = _prefs.getFloat("ovThresh", 260.0);
+        _underVoltageThreshold = _prefs.getFloat("uvThresh", 195.0);
         _overCurrentThreshold = _prefs.getFloat("ocThresh", 20.0);
         _phaseImbalanceThreshold = _prefs.getFloat("piThresh", 15.0);
         _lowPFThreshold = _prefs.getFloat("lpThresh", 0.80);
@@ -22,6 +22,14 @@ public:
         _freqMaxThreshold = _prefs.getFloat("fMaxThresh", 50.5);
         _highPowerThreshold = _prefs.getFloat("hpThresh", 5000.0);
         _temperatureThreshold = _prefs.getFloat("tempThresh", 40.0);
+        // Offset-only trim. The divider topology is a build-time fact (NTC_SENSOR_TO_VCC
+        // in global.h), so there is nothing to switch at runtime, and a stored one-point
+        // gain from an older build is deliberately ignored: a stale ratio would silently
+        // skew the reading the operator is trying to trim with an offset.
+        _tempOffsetC = _prefs.getFloat("tempOffC", NTC_DEFAULT_OFFSET_C);
+        if (!isfinite(_tempOffsetC) || _tempOffsetC < -20.0f || _tempOffsetC > 20.0f)
+            _tempOffsetC = NTC_DEFAULT_OFFSET_C;
+        _applyNtcConfig(false);
         _apiKey = _prefs.getString("apiKey", "");
         if (_apiKey.length() > 0 && !isValidApiKeyString(_apiKey)) {
             // A key written by an older firmware (or garbage in NVS) would be injected
@@ -31,9 +39,15 @@ public:
             _apiKey = "";
             _prefs.remove("apiKey");
         }
+        LOGF("[CONFIG] loaded from NVS (localMode=%d, publishMs=%d, key=%s)\n",
+            _localMode, _publishIntervalMs, _apiKey.length() ? "set" : "none");
+    }
 
-        LOGF("[CONFIG] loaded from NVS (localMode=%d, publishMs=%d)\n",
-            _localMode, _publishIntervalMs);
+    // Apply ONLY the clock from any server response (2xx or 4xx). A rejected publish
+    // still carries "serverTime"; using it keeps the clock disciplined instead of
+    // freezing the dashboard at the last successful sync.
+    void syncClockOnly(const String& json) {
+        _syncTimeFromServer(json);
     }
 
     void parseAndApply(const String& json) {
@@ -41,6 +55,10 @@ public:
         // "ignore server thresholds"; the clock is not a threshold. Without this,
         // a battery-less device whose RTC was lost could never recover its clock.
         _syncTimeFromServer(json);
+
+        // Key provisioning is a credential, not a threshold: it must also work in
+        // local mode, otherwise a device in local mode could never become keyed.
+        _applyKeyFromServer(json);
 
         if (_localMode) {
             LOGD("[CONFIG] Local mode ON — ignoring server config");
@@ -209,6 +227,55 @@ public:
             if (ceFound && (ceVal != 0) != g_calEnabled) { g_calEnabled = (ceVal != 0); _calDirty = true; }
         }
 
+        // ---- NTC temperature offset (device page only) -------------------------
+        // The server has no column for this: it describes this particular sensor and
+        // divider, so it lives in NVS on the device. One number, added to the reading.
+        _lastTempCalResult = 0;
+        {
+            bool f;
+            float v = _extractFloat(json, "\"tempOffsetC\":", f);
+            if (f && isfinite(v) && v >= -20.0f && v <= 20.0f && v != _tempOffsetC) {
+                _tempOffsetC = v;
+                _configDirty = true;
+                _ntcChanged = true;
+            }
+
+            // "tempActual" is the reading of a reference thermometer. Store the difference
+            // between it and what the device currently shows, so the operator types the real
+            // temperature once and the display matches it. g_ntcLastC already contains the
+            // current offset, hence "add the residual" rather than "replace".
+            float actual = _extractFloat(json, "\"tempActual\":", f);
+            if (f && isfinite(actual) && actual > -20.0f && actual < 100.0f) {
+                if (g_ntcValid && isfinite(g_ntcLastC)) {
+                    const float off = _tempOffsetC + (actual - g_ntcLastC);
+                    if (isfinite(off) && off >= -20.0f && off <= 20.0f) {
+                        const float old = _tempOffsetC;
+                        _tempOffsetC = off;
+                        _configDirty = true;
+                        _ntcChanged = true;
+                        _lastTempCalResult = 1;
+                        LOGF("[TEMP] Offset from reference: actual=%.1f C, read=%.1f C, "
+                             "offset=%+.1f C (was %+.1f)\n",
+                             actual, g_ntcLastC, _tempOffsetC, old);
+                    } else {
+                        _lastTempCalResult = -1;
+                        LOGF("[TEMP] Reference rejected: needed offset %+.1f C is outside "
+                             "-20..20 (actual=%.1f, read=%.1f) — check the sensor\n",
+                             off, actual, g_ntcLastC);
+                    }
+                } else {
+                    _lastTempCalResult = -1;
+                    LOGF("[TEMP] Reference not applied: no valid NTC reading yet (actual=%.1f C)\n",
+                         actual);
+                }
+            }
+        }
+
+        if (_ntcChanged) {
+            _applyNtcConfig();
+            _ntcChanged = false;
+        }
+
         if (_publishIntervalMs < 1000) { _publishIntervalMs = PUBLISH_INTERVAL_MS; _configDirty = true; }
         if (_configDirty) {
             _saveToNvs();
@@ -224,7 +291,7 @@ public:
 
     String toJson() const {
         String j;
-        j.reserve(300);
+        j.reserve(460);
         j += "{";
         j += "\"localMode\":" + String(_localMode ? "true" : "false");
         j += ",\"publishIntervalMs\":" + String(_publishIntervalMs);
@@ -238,11 +305,21 @@ public:
         j += ",\"freqMax\":" + String(_freqMaxThreshold, 1);
         j += ",\"highPower\":" + String(_highPowerThreshold, 1);
         j += ",\"temperatureThreshold\":" + String(_temperatureThreshold, 1);
+        // NTC calibration + live diagnostics. The device page shows the raw millivolts
+        // and resistance so a wiring/sensor problem can be diagnosed remotely without
+        // the serial console (UART0 is used by PZEM3).
+        j += ",\"tempOffsetC\":" + String(_tempOffsetC, 2);
+        j += ",\"tempNowC\":" + String(g_ntcLastC, 1);
+        j += ",\"tempRawMv\":" + String(g_ntcLastMv);
+        j += ",\"tempRawOhm\":" + String(g_ntcLastOhm, 0);
+        j += ",\"tempValid\":" + String(g_ntcValid ? "true" : "false");
+        j += ",\"tempCalResult\":" + String(_lastTempCalResult);
         j += ",\"source\":\"" + String(_localMode ? "local" : "server") + "\"";
         j += ",\"serverReachable\":" + String(_serverReachable ? "true" : "false");
         j += ",\"sensorType\":" + String((int)g_sensorType);
         j += ",\"calEnabled\":" + String(g_calEnabled ? "true" : "false");
         j += ",\"apiKeySet\":" + String(_apiKey.length() > 0 ? "true" : "false");
+        j += ",\"pendingApproval\":" + String(_pendingApproval ? "true" : "false");
         j += ",\"cal\":{";
         j += "\"current\":" + String(g_cal.current, 4);
         j += ",\"power\":" + String(g_cal.power, 4);
@@ -265,10 +342,32 @@ public:
     float getFreqMaxThreshold() const { return _freqMaxThreshold; }
     float getHighPowerThreshold() const { return _highPowerThreshold; }
     float getTemperatureThreshold() const { return _temperatureThreshold; }
+    float getTempOffsetC() const { return _tempOffsetC; }
     bool getLocalMode() const { return _localMode; }
     String getApiKey() const { return _apiKey; }
+    bool hasApiKey() const { return _apiKey.length() > 0; }
+    bool isPendingApproval() const { return _pendingApproval; }
+
+    // True exactly once after a server-issued key was committed to NVS. The main
+    // loop uses it to publish immediately instead of waiting out the interval.
+    bool consumeKeyUpdated() {
+        bool v = _keyUpdated;
+        _keyUpdated = false;
+        return v;
+    }
+
     void setServerReachable(bool r) { _serverReachable = r; }
     bool isServerReachable() const { return _serverReachable; }
+
+    // Last publish outcome (HTTP code + reason), so the device page can explain an
+    // offline server instead of just showing a red banner. Negative code = transport
+    // error, 0 = no publish attempted yet.
+    void setServerStatus(int code, const String& err) {
+        _serverStatus = code;
+        _serverStatusErr = err;
+    }
+    int getServerStatus() const { return _serverStatus; }
+    String getServerStatusErr() const { return _serverStatusErr; }
 
     // True when the server asks the device to reset its tracked consumption data
     // (sent once; the device acls via resetAck in the next publish payload).
@@ -341,11 +440,13 @@ private:
     bool _localMode = false;
     int _phaseCount = 3;
     bool _serverReachable = false;
+    int  _serverStatus = 0;
+    String _serverStatusErr;
     bool _configDirty = false;
     bool _calDirty = false;
     int _publishIntervalMs = PUBLISH_INTERVAL_MS;
-    float _overVoltageThreshold = 253.0;
-    float _underVoltageThreshold = 207.0;
+    float _overVoltageThreshold = 260.0;
+    float _underVoltageThreshold = 195.0;
     float _overCurrentThreshold = 20.0;
     float _phaseImbalanceThreshold = 15.0;
     float _lowPFThreshold = 0.80;
@@ -353,9 +454,62 @@ private:
     float _freqMaxThreshold = 50.5;
     float _highPowerThreshold = 5000.0;
     float _temperatureThreshold = 40.0;
+    float _tempOffsetC = NTC_DEFAULT_OFFSET_C;
+    bool  _ntcChanged = false;
+    int   _lastTempCalResult = 0;   // 0 = not requested, 1 = applied, -1 = rejected
     String _apiKey;
+    bool _keyUpdated = false;
+    bool _pendingApproval = false;
 
     Preferences _prefs;
+
+    // Server-issued credentials and state. Called from parseAndApply on every response,
+    // before the local-mode guard, so enrolment also works in local mode.
+    //   "apiKey":"<43 chars>"     — present exactly once, on the publish that provisions
+    //                               the device. Written to NVS with verification; a failed
+    //                               write is retried and logged loudly, because losing it
+    //                               would leave the device unable to authenticate.
+    //   "pendingApproval":true    — the key exists but a SuperAdmin has not approved the
+    //                               meter yet; publishes are answered, data is not saved.
+    void _applyKeyFromServer(const String& json) {
+        bool found;
+        String k = _extractStr(json, "\"apiKey\":\"", found);
+        if (found && k.length() > 0) {
+            if (!isValidApiKeyString(k)) {
+                LOGF("[CONFIG] Server API key rejected: invalid format (len=%d)\n", k.length());
+            } else if (k != _apiKey) {
+                bool stored = false;
+                for (int attempt = 0; attempt < 3 && !stored; attempt++) {
+                    _prefs.putString("apiKey", k);
+                    stored = (_prefs.getString("apiKey", "") == k);
+                }
+                // Keep the key in RAM even if NVS refused it: the meter must be able to
+                // authenticate now, and the server re-sends the derived key on the next
+                // keyless publish after a reboot, so a full NVS partition is recoverable.
+                _apiKey = k;
+                _keyUpdated = true;
+                if (stored) {
+                    LOGF("[CONFIG] *** Device key received from server and saved (len=%d) ***\n",
+                         k.length());
+                } else {
+                    LOGF("[CONFIG] *** WARNING: device key NVS write failed; using it from RAM. "
+                         "It will be re-requested after reboot. ***\n");
+                }
+            }
+        }
+
+        int pa = _extractInt(json, "\"pendingApproval\":", found);
+        if (found) {
+            bool pending = (pa != 0);
+            if (pending != _pendingApproval) {
+                _pendingApproval = pending;
+                if (pending)
+                    LOGF("[CONFIG] Device key is PENDING admin approval - data is not being saved\n");
+                else
+                    LOGF("[CONFIG] Device key approved - data is now being saved\n");
+            }
+        }
+    }
 
     // Parse the UTC "serverTime" field from any server response and discipline
     // both the DS3231 and the ESP32 software clock. Called on every successful
@@ -389,7 +543,17 @@ private:
         _prefs.putFloat("fMaxThresh", _freqMaxThreshold);
         _prefs.putFloat("hpThresh", _highPowerThreshold);
         _prefs.putFloat("tempThresh", _temperatureThreshold);
+        _prefs.putFloat("tempOffC", _tempOffsetC);
         _prefs.putString("apiKey", _apiKey);
+    }
+
+    // Publish the in-RAM calibration to the sensor. revision++ makes TempSensor drop
+    // its EWMA history so the next sample is the corrected value, not a blend.
+    void _applyNtcConfig(bool bumpRevision = true) {
+        g_ntcCal.resGain = NTC_DEFAULT_GAIN;
+        g_ntcCal.offsetC = _tempOffsetC;
+        g_ntcCal.toVcc = (NTC_SENSOR_TO_VCC != 0);
+        if (bumpRevision) g_ntcCal.revision++;
     }
 
     void _saveCalForType(SensorType t) {
@@ -505,6 +669,10 @@ private:
         while (pos < (int)json.length() && json[pos] == ' ') pos++;
         String val;
         bool dotFound = false;
+        // Negative values are real: calibration offsets and the temperature trim are
+        // signed. The old parser silently turned "-5.5" into 0.
+        if (pos < (int)json.length() && (json[pos] == '-' || json[pos] == '+'))
+            val += json[pos++];
         while (pos < (int)json.length()) {
             char c = json[pos];
             if ((c >= '0' && c <= '9') || (c == '.' && !dotFound)) {
@@ -513,7 +681,7 @@ private:
                 pos++;
             } else break;
         }
-        return val.length() > 0 ? val.toFloat() : 0.0;
+        return (val.length() > 0 && val != "-" && val != "+") ? val.toFloat() : 0.0;
     }
 };
 

@@ -14,9 +14,20 @@ struct PhaseData {
     float current = 0;
     float power = 0;
     float pf = 0;
+    // Apparent and reactive power are derived ONCE, here in the firmware, from
+    // the already-calibrated V, I and P. The server stores these numbers and
+    // must never rebuild them from V/I/P again (that was the dual-calculation
+    // bug that produced a fake PF on the dashboard).
+    float apparent = 0;   // S = V * I
+    float reactive = 0;   // Q = sqrt(S^2 - P^2)
+    float peakCurrent = 0;
+    float peakPower = 0;
     float energy = 0;
     float delta = 0;
     bool connected = false;
+    // millis() of the last successful meter read. Only diagnostics: /api/raw
+    // reports the age so a "stale" value is not mistaken for a live one.
+    uint32_t lastMs = 0;
 };
 
 struct WindowAgg {
@@ -51,13 +62,55 @@ struct EnergyData {
 
     bool resetAck = false;
 
+    // Zero-touch enrolment: on first contact the device reports its Wi-Fi MAC, the
+    // server derives a per-device key and returns it once. Empty afterwards.
+    String deviceMac;
+
+    // ---- Firmware OTA handshake ------------------------------------------------
+    // Version compiled into the running image. Sent on every publish so the panel can
+    // show what the hardware really runs instead of guessing it.
+    String firmwareVersion;
+
+    // Outcome of the last server-requested update. Repeated on every publish until one
+    // succeeds, then cleared (the server settles the job from the job id + version).
+    String otaJobId;
+    String otaStatus;
+    String otaError;
+
     String toJson() const {
         String j;
-        j.reserve(512);
+        j.reserve(640);
         j = "{";
         j += "\"deviceId\":\"";
         j += deviceId;
         j += "\"";
+
+        // Sent only on the publish that provisions the device.
+        if (deviceMac.length() > 0) {
+            j += ",\"mac\":\"";
+            j += deviceMac;
+            j += "\"";
+        }
+
+        if (firmwareVersion.length() > 0) {
+            j += ",\"firmwareVersion\":\"";
+            j += firmwareVersion;
+            j += "\"";
+        }
+
+        if (otaJobId.length() > 0 && otaStatus.length() > 0) {
+            j += ",\"otaJobId\":\"";
+            j += otaJobId;
+            j += "\",\"otaStatus\":\"";
+            j += otaStatus;
+            j += "\"";
+            if (otaError.length() > 0) {
+                j += ",\"otaError\":\"";
+                j += otaError;
+                j += "\"";
+            }
+        }
+
         j += ",\"timestamp\":\"";
         j += timestamp;
         j += "\"";
@@ -79,12 +132,20 @@ struct EnergyData {
             j += _safeNum(p.current, 2);
             j += ",\"power\":";
             j += _safeNum(p.power, 2);
+            j += ",\"apparent\":";
+            j += _safeNum(p.apparent, 2);
+            j += ",\"reactive\":";
+            j += _safeNum(p.reactive, 2);
             j += ",\"pf\":";
             j += _safeNum(p.pf, 2);
             j += ",\"energy\":";
             j += _safeNum(p.energy, 3);
             j += ",\"delta\":";
             j += _safeNum(p.delta, 4);
+            j += ",\"peakCurrent\":";
+            j += _safeNum(p.peakCurrent, 3);
+            j += ",\"peakPower\":";
+            j += _safeNum(p.peakPower, 1);
             j += ",\"connected\":";
             j += String(p.connected ? "true" : "false");
             j += "}";
@@ -121,6 +182,24 @@ struct EnergyData {
         addPhase("phaseA", phaseA);
         addPhase("phaseB", phaseB);
         addPhase("phaseC", phaseC);
+
+        // Three-phase totals are computed ONCE here. The server stores this
+        // object verbatim and must not add the phases up again.
+        {
+            const float tP = phaseA.power + phaseB.power + phaseC.power;
+            const float tS = phaseA.apparent + phaseB.apparent + phaseC.apparent;
+            const float tQ = phaseA.reactive + phaseB.reactive + phaseC.reactive;
+            const float tPf = (tS > 0.001f) ? constrain(tP / tS, 0.0f, 1.0f) : 0.0f;
+            j += ",\"total\":{\"power\":";
+            j += _safeNum(tP, 2);
+            j += ",\"apparent\":";
+            j += _safeNum(tS, 2);
+            j += ",\"reactive\":";
+            j += _safeNum(tQ, 2);
+            j += ",\"pf\":";
+            j += _safeNum(tPf, 3);
+            j += "}";
+        }
 
         addWin("phaseA", winA);
         addWin("phaseB", winB);

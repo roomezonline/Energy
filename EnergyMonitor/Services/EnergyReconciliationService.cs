@@ -119,8 +119,14 @@ public class EnergyReconciliationService : IEnergyReconciliationService
                 result.Warnings.Add(
                     $"پرش غیرممکن در {prev.Timestamp:o} → {current.Timestamp:o} رد شد " +
                     $"(A={a:F3}, B={b:F3}, C={c:F3} kWh در {gap.TotalHours:F2} ساعت)");
-                prev = current; // baseline advances: the rejected jump is never re-counted
-                continue;
+
+                // Same rule as live ingestion: only the impossible phase is dropped. The
+                // phases that are physically possible describe real energy, and rejecting
+                // the whole interval here used to make a rebuild disagree with what the
+                // live path had already counted (and to block billing on a single glitch).
+                if (a > maxPlausible) a = 0;
+                if (b > maxPlausible) b = 0;
+                if (c > maxPlausible) c = 0;
             }
 
             if (a <= 0 && b <= 0 && c <= 0)
@@ -302,10 +308,12 @@ public class EnergyReconciliationService : IEnergyReconciliationService
             var maxPlausible = EnergyDeltaEngine.MaxPlausible(gap);
             if (a > maxPlausible || b > maxPlausible || c > maxPlausible)
             {
-                // Same rejection rule as ingestion/rebuild: the baseline advances so the
-                // impossible jump is never counted later either.
-                prev = current;
-                continue;
+                // Same rule as ingestion and the rebuild: drop only the impossible phase.
+                // Dropping the whole interval made this audit disagree with the live path
+                // and under-report the counter total.
+                if (a > maxPlausible) a = 0;
+                if (b > maxPlausible) b = 0;
+                if (c > maxPlausible) c = 0;
             }
 
             // Attribution must mirror ingestion exactly, otherwise a correct history would

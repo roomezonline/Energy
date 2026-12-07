@@ -138,6 +138,15 @@ public class BillingCalculationResult
     public decimal Tier2Cost { get; set; }
     public decimal Tier3Cost { get; set; }
 
+    // Official residential (خانگی) tariff. The invoice shows every band that was
+    // actually applied, grouped by Persian month / season / pattern scenario.
+    public bool IsResidential { get; set; }
+    public string? ResidentialRegionCode { get; set; }
+    public decimal? MonthlyAverageKWh { get; set; }
+    public string? ResidentialSeason { get; set; }
+    public bool IsOverPattern { get; set; }
+    public List<ResidentialBandDetail> ResidentialBands { get; set; } = new();
+
     public decimal SubTotal { get; set; }
     public int TaxPercent { get; set; } = 9;
     public decimal TaxAmount { get; set; }
@@ -170,4 +179,28 @@ public class BillingCalculationResult
 public interface IBillingService
 {
     Task<BillingCalculationResult> CalculateAsync(BillingCalculationRequest request, CancellationToken ct = default);
+}
+
+/// <summary>
+/// One applied residential band, ready for display. <see cref="GroupLabel"/> is set on the
+/// first row of each month/season/scenario group and <see cref="ShowGroupHeader"/> tells the
+/// UI to render a separator row before it.
+/// </summary>
+public class ResidentialBandDetail
+{
+    public string Season { get; set; } = string.Empty;
+    public string Scenario { get; set; } = string.Empty;
+    public int PersianYear { get; set; }
+    public int PersianMonth { get; set; }
+    public decimal PatternKWh { get; set; }
+    public decimal MonthlyKWh { get; set; }
+    public decimal BandFromKWh { get; set; }
+    public decimal BandToKWh { get; set; }
+    public decimal Coefficient { get; set; }
+    public decimal TariffFactor { get; set; }
+    public decimal RatePerKWh { get; set; }
+    public decimal KWh { get; set; }
+    public decimal Cost { get; set; }
+    public bool ShowGroupHeader { get; set; }
+    public string GroupLabel { get; set; } = string.Empty;
 }

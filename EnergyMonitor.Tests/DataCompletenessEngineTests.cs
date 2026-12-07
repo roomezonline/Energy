@@ -131,4 +131,76 @@ public class DataCompletenessEngineTests
 
         Assert.False(r.IsComplete);
     }
+
+    [Fact]
+    public void RecoveredOutageHours_CountAsMeasured_ButAreReportedSeparately()
+    {
+        // A 3 h outage whose energy was recovered from the meter's cumulative counter: the
+        // meter DID measure it, so it must not block the invoice. The old snapshot-only
+        // gate refused a final invoice for a fully recovered period.
+        var recovered = new List<RecoveredPeriod>
+        {
+            new(Start.AddHours(5), Start.AddHours(8), 12.5m)
+        };
+
+        var r = DataCompletenessEngine.Evaluate(
+            "D1", Hours(24, skipFrom: 5, skipTo: 7), Start, Start.AddHours(24), null, recovered);
+
+        Assert.True(r.IsComplete);
+        Assert.Equal(100m, r.CoveragePercent);
+        Assert.Equal(0m, r.MaxGapHours);
+        Assert.Equal(3m, r.RecoveredHours);
+        Assert.Equal(12.5m, r.RecoveredKWh);
+    }
+
+    [Fact]
+    public void RecoveredData_DoesNotHideAnUnrecoveredGap()
+    {
+        // Only one of the two missing hours was recovered; the other 2 h gap still fails.
+        var recovered = new List<RecoveredPeriod>
+        {
+            new(Start.AddHours(5), Start.AddHours(6), 4m)
+        };
+
+        var r = DataCompletenessEngine.Evaluate(
+            "D1", Hours(24, skipFrom: 5, skipTo: 7), Start, Start.AddHours(24), null, recovered);
+
+        Assert.False(r.IsComplete);
+        Assert.Equal(2m, r.MaxGapHours);
+        Assert.Equal(1m, r.RecoveredHours);
+        Assert.Equal(4m, r.RecoveredKWh);
+    }
+
+    [Fact]
+    public void RecoveredPeriodOutsideTheBillingWindow_IsIgnored()
+    {
+        var recovered = new List<RecoveredPeriod>
+        {
+            new(Start.AddHours(-10), Start.AddHours(-9), 99m)
+        };
+
+        var r = DataCompletenessEngine.Evaluate(
+            "D1", Hours(24, skipFrom: 5, skipTo: 7), Start, Start.AddHours(24), null, recovered);
+
+        Assert.False(r.IsComplete);
+        Assert.Equal(0m, r.RecoveredHours);
+        Assert.Equal(0m, r.RecoveredKWh);
+    }
+
+    [Fact]
+    public void OverlappingRecoveredPeriods_AreNotCountedTwice()
+    {
+        var recovered = new List<RecoveredPeriod>
+        {
+            new(Start.AddHours(5), Start.AddHours(7), 6m),
+            new(Start.AddHours(6), Start.AddHours(8), 6m)
+        };
+
+        var r = DataCompletenessEngine.Evaluate(
+            "D1", Hours(24, skipFrom: 5, skipTo: 7), Start, Start.AddHours(24), null, recovered);
+
+        Assert.True(r.IsComplete);
+        // Three real hours, not four: the overlap is merged.
+        Assert.Equal(3m, r.RecoveredHours);
+    }
 }

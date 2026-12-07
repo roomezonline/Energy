@@ -1,12 +1,15 @@
 @page "/alarms"
 @using System.Net.Http.Json
+@using EnergyMonitor.Domain.Security
 @inject HttpClient Http
 @inject IJSRuntime JS
 @inject NavigationManager Nav
 @inject AuthService Auth
 @inject ToastService Toast
+@inject WorkspaceService Workspace
+@inject NavigationManager Nav
 
-@if (Auth.IsInRole("Admin"))
+@if (Auth.HasPermission(PermissionCodes.AlarmView))
 {
 <div class="alm-container">
     <div class="alm-top">
@@ -39,6 +42,11 @@
     {
         @* Filters *@
         <div class="alm-filters">
+            <div class="alm-fil alm-fil-search">
+                <span class="alm-fil-icon">🔍</span>
+                <input class="alm-fil-in" type="search" placeholder="جستجوی عنوان، پیام یا دستگاه…"
+                       @bind="_search" @bind:event="oninput" />
+            </div>
             <div class="alm-fil">
                 <span class="alm-fil-icon">📡</span>
                 <select class="alm-fil-sl" @bind="_selectedDeviceId" @bind:after="Load">
@@ -66,9 +74,13 @@
                     <option value="true">رفع شده</option>
                 </select>
             </div>
-            @if (_alarms.Any(a => !a.IsResolved))
+            @* Shown even with an empty list on purpose: the meter keeps its own alarm history
+               in NVS, so "no alarm on the server" does not mean "no alarm on the board". This
+               button also advances the device clear epoch, the only way to wipe the meter's
+               local history (and its red LED) remotely. *@
+            @if (Auth.HasPermission(PermissionCodes.AlarmResolve))
             {
-                <button class="alm-btn alm-btn-clear" @onclick="ClearAll" title="پاک کردن همه هشدارهای فعال">✕ پاک کردن همه</button>
+                <button class="alm-btn alm-btn-clear" @onclick="ClearAll" title="پاک کردن هشدارهای فعال و حافظهٔ هشدار دستگاه">✕ پاک کردن همه</button>
             }
         </div>
 
@@ -76,18 +88,22 @@
         {
             <div class="alm-loading"><div class="alm-spinner"></div></div>
         }
-        else if (_alarms.Count == 0)
+        else if (VisibleAlarms.Count == 0)
         {
             <div class="alm-empty">
                 <div class="alm-empty-icon">🔔</div>
-                <div class="alm-empty-t">هشدار یافت نشد</div>
-                <div class="alm-empty-d">هیچ هشدار فعال یا ثبت شده‌ای با فیلترهای فعلی وجود ندارد.</div>
+                <div class="alm-empty-t">هشداری با این فیلترها نیست</div>
+                <div class="alm-empty-d">دستگاه، سطح، وضعیت یا عبارت جستجو را تغییر دهید.</div>
+                @if (_search.Length > 0)
+                {
+                    <button class="alm-btn alm-btn-help" @onclick="ClearSearch">پاک کردن جستجو</button>
+                }
             </div>
         }
         else
         {
             <div class="alm-list">
-                @foreach (var a in _alarms)
+                @foreach (var a in VisibleAlarms)
                 {
                     var sev = a.Severity ?? "";
                     var sevClass = sev.ToLower() switch { "critical" => "alm-sev-crit", "warning" => "alm-sev-warn", _ => "alm-sev-info" };
@@ -136,19 +152,26 @@
                                 }
                             </div>
                         </div>
-                        @if (!a.IsResolved)
-                        {
-                            <div class="alm-card-act">
+                        <div class="alm-card-act">
+                            @if (Auth.HasPermission(PermissionCodes.MonitorView) && !string.IsNullOrEmpty(a.DeviceId))
+                            {
+                                <a class="alm-btn alm-btn-monitor" href="@MonitorHref(a.DeviceId!)" title="پایش این دستگاه">
+                                    <span>📊</span>
+                                    <span>پایش</span>
+                                </a>
+                            }
+                            @if (!a.IsResolved && Auth.HasPermission(PermissionCodes.AlarmResolve))
+                            {
                                 <button class="alm-btn alm-btn-resolve" @onclick="() => Resolve(a.Id)">
                                     <span>✓</span>
                                     <span>رفع</span>
                                 </button>
-                            </div>
-                        }
+                            }
+                        </div>
                     </div>
                 }
             </div>
-            @if (_alarms.Any(a => !a.IsResolved))
+            @if (_alarms.Any(a => !a.IsResolved) && Auth.HasPermission(PermissionCodes.AlarmResolve))
             {
                 <div class="alm-bulk-bar">
                     <button class="alm-btn alm-btn-clear" @onclick="ClearAll">✕ رفع همه هشدارهای فعال</button>
@@ -174,6 +197,7 @@
                 <div class="alm-mb-step"><span class="alm-step-n">۲</span><span>هشدارهای فعال (بحرانی / هشدار / اطلاعات) را بررسی کنید.</span></div>
                 <div class="alm-mb-step"><span class="alm-step-n">۳</span><span>پس از بررسی، دکمه «رفع» را بزنید یا همه را یکباره پاک کنید.</span></div>
                 <div class="alm-mb-tip">💡 هشدارها به‌صورت خودکار توسط دستگاه‌ها ثبت می‌شوند و نیاز به بررسی دارند.</div>
+                <div class="alm-mb-tip">🧹 «پاک کردن همه» هم هشدارهای سرور و هم تاریخچهٔ هشدارهای محلی دستگاه را پاک می‌کند. اگر دستگاه آفلاین باشد، در اولین اتصال بعدی همگام می‌شود.</div>
             </div>
             <div class="alm-mf">
                 <button class="alm-btn alm-btn-help" @onclick="() => _showHelp = false">متوجه شدم</button>
@@ -199,10 +223,51 @@ else
     private string _filterSeverity = "";
     private string _filterResolved = "";
     private string _selectedDeviceId = "";
+    private string _search = "";
+
+    /// <summary>Text filter is applied client-side to the already scoped alarm list.</summary>
+    private List<AlarmItem> VisibleAlarms
+    {
+        get
+        {
+            var term = _search.Trim();
+            if (term.Length == 0) return _alarms;
+
+            return _alarms.Where(a =>
+                Contains(a.Title, term) ||
+                Contains(a.Message, term) ||
+                Contains(a.DeviceId, term) ||
+                Contains(a.Phase, term)).ToList();
+        }
+    }
+
+    private static bool Contains(string? value, string term)
+        => !string.IsNullOrEmpty(value) && value.Contains(term, StringComparison.OrdinalIgnoreCase);
+
+    private void ClearSearch()
+    {
+        _search = "";
+        StateHasChanged();
+    }
+
+    /// <summary>Alarm → the monitoring panel of the same meter, carrying its centre.</summary>
+    private string MonitorHref(string deviceId)
+    {
+        var device = Workspace.Devices.FirstOrDefault(d =>
+            string.Equals(d.DeviceId, deviceId, StringComparison.OrdinalIgnoreCase));
+
+        var parameters = new Dictionary<string, object?> { ["device"] = deviceId };
+        if (device is not null) parameters["center"] = device.CenterId.ToString();
+        return Nav.GetUriWithQueryParameters("/monitoring", parameters);
+    }
 
     protected override async Task OnInitializedAsync()
     {
-        if (Auth.IsInRole("Admin")) await LoadDevices();
+        if (Auth.HasPermission(PermissionCodes.AlarmView))
+        {
+            await Workspace.EnsureLoadedAsync();
+            await LoadDevices();
+        }
     }
 
     private async Task LoadDevices()
@@ -241,12 +306,27 @@ else
 
     private async Task ClearAll()
     {
-        foreach (var a in _alarms.Where(x => !x.IsResolved))
+        try
         {
-            try { await Http.PostAsync($"api/v2/alarms/{a.Id}/resolve", null); } catch { }
+            // One request, not one per alarm: the server resolves the open set and bumps the
+            // device's clear epoch, so the meter wipes its own local alarm history on its
+            // next publish (an offline meter catches up when it reconnects).
+            var url = "api/v2/alarms/clear";
+            if (!string.IsNullOrEmpty(_selectedDeviceId))
+                url += $"?deviceId={Uri.EscapeDataString(_selectedDeviceId)}";
+
+            var resp = await Http.PostAsync(url, null);
+            if (resp.IsSuccessStatusCode)
+            {
+                Toast.ShowSuccess("هشدارها پاک شدند؛ فرمان پاک‌سازی حافظهٔ دستگاه تا ۱۵ ثانیهٔ آینده اعمال می‌شود");
+                await Load();
+            }
+            else
+            {
+                Toast.ShowError($"خطا در پاک کردن هشدارها ({resp.StatusCode})");
+            }
         }
-        Toast.ShowSuccess("همه هشدارهای فعال رفع شدند");
-        await Load();
+        catch { Toast.ShowError("خطا در ارتباط با سرور"); }
     }
 
     public class AlarmItem
@@ -292,6 +372,8 @@ else
 .alm-btn-clear:hover{background:var(--red);color:#fff}
 .alm-btn-resolve{background:var(--green-bg);color:var(--green);padding:7px 14px;font-size:12px;border-radius:8px}
 .alm-btn-resolve:hover{background:var(--green);color:#fff}
+.alm-btn-monitor{display:inline-flex;align-items:center;gap:5px;background:var(--blue-bg);color:var(--blue);padding:7px 12px;font-size:12px;border-radius:8px;text-decoration:none;font-weight:600;margin-left:6px}
+.alm-btn-monitor:hover{background:var(--blue);color:#fff}
 
 /* Prereq */
 .alm-prereq{display:flex;gap:14px;padding:16px 18px;background:linear-gradient(135deg,var(--gold-bg),#fffbeb);border:1px solid #fde68a;border-radius:14px;margin-bottom:20px;align-items:flex-start}
@@ -308,6 +390,10 @@ else
 .alm-fil-icon{position:absolute;right:11px;top:50%;transform:translateY(-50%);z-index:1;font-size:13px;pointer-events:none}
 .alm-fil-sl{width:100%;padding:9px 34px 9px 30px;border:1px solid var(--border);border-radius:10px;background:var(--bg-card);color:var(--text);font-size:12px;font-weight:500;outline:none;transition:border-color .2s,box-shadow .2s;font-family:var(--font);appearance:none;-webkit-appearance:none;cursor:pointer;min-height:38px}
 .alm-fil-sl:focus{border-color:var(--blue);box-shadow:0 0 0 3px var(--blue-glow)}
+.alm-fil-search{flex:1 1 220px;min-width:200px}
+.alm-fil-in{width:100%;padding:9px 34px 9px 30px;border:1px solid var(--border);border-radius:10px;background:var(--bg-card);color:var(--text);font-size:12px;font-weight:500;outline:none;transition:border-color .2s,box-shadow .2s;font-family:var(--font);min-height:38px}
+.alm-fil-in:focus{border-color:var(--blue);box-shadow:0 0 0 3px var(--blue-glow)}
+.alm-fil-in::placeholder{color:var(--text-muted)}
 
 /* Loading */
 .alm-loading{text-align:center;padding:60px 20px}

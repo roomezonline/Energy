@@ -1,9 +1,11 @@
 @page "/dashboard"
 @using System.Net.Http.Json
+@using EnergyMonitor.Domain.Security
 @inject HttpClient Http
 @inject NavigationManager Nav
 @inject AuthService Auth
 @inject ToastService Toast
+@inject WorkspaceService Workspace
 
 <div class="dash-container">
     @* ── Welcome Header ── *@
@@ -16,7 +18,7 @@
                 <p class="dash-welcome-sub">به سامانه هوشمند مدیریت انرژی <strong>پایشگر</strong> خوش آمدید. از طریق کارت‌های زیر به بخش‌های مختلف دسترسی پیدا کنید.</p>
             </div>
             <div class="dash-welcome-role">
-                <span class="dash-role-badge">@(Auth.CurrentUser?.Role ?? "—")</span>
+                <span class="dash-role-badge">@(string.IsNullOrEmpty(Auth.CurrentUser?.RoleName) ? (Auth.CurrentUser?.Role ?? "—") : Auth.CurrentUser!.RoleName)</span>
             </div>
         </div>
     </div>
@@ -53,8 +55,35 @@
         </div>
     </div>
 
+    @* ── Centres → devices (visual relationships) ── *@
+    @if (Auth.HasPermission(PermissionCodes.DeviceView) && Workspace.Centers.Count > 0)
+    {
+        <div class="dash-centers">
+            <div class="dash-centers-h">
+                <span class="dash-centers-t">🏢 مراکز و دستگاه‌های آن‌ها</span>
+                <a href="/devices" class="dash-centers-all">همه دستگاه‌ها ←</a>
+            </div>
+            <div class="dash-centers-grid">
+                @foreach (var c in Workspace.Centers)
+                {
+                    <a class="dash-center" href="@CenterHref(c.Id)">
+                        <div class="dash-center-h">
+                            <span class="dash-center-n">@c.Name</span>
+                            <span class="dash-center-b @(c.IsActive ? "on" : "off")">@(c.IsActive ? "فعال" : "غیرفعال")</span>
+                        </div>
+                        <div class="dash-center-meta">
+                            <span class="dash-center-code ltr">@c.Code</span>
+                            <span class="dash-center-cnt">@Fa(DeviceCount(c.Id).ToString()) دستگاه</span>
+                        </div>
+                        <div class="dash-center-go">مشاهده دستگاه‌ها ←</div>
+                    </a>
+                }
+            </div>
+        </div>
+    }
+
     @* ── Calibration Audit ── *@
-    @if (Auth.IsInRole("Admin") && _cal is not null)
+    @if (Auth.HasPermission(PermissionCodes.CalibrationView) && _cal is not null)
     {
         <div class="dash-cal @(_cal.Uncalibrated > 0 || _cal.Expired > 0 ? "dash-cal--warn" : "dash-cal--ok")">
             <div class="dash-cal-head">
@@ -68,27 +97,28 @@
                                 <span>
                                     @if (_cal.Uncalibrated > 0)
                                     {
-                                        <span>@Fa(_cal.Uncalibrated.ToString()) دستگاه تأیید نشده است. </span>
+                                        <span>@Fa(_cal.Uncalibrated.ToString()) دستگاه گواهی کنتور مرجع ندارد. </span>
                                     }
                                     @if (_cal.Expired > 0)
                                     {
-                                        <span>@Fa(_cal.Expired.ToString()) دستگاه کالیبراسیون منقضی دارد. </span>
+                                        <span>@Fa(_cal.Expired.ToString()) دستگاه گواهی مرجع منقضی دارد. </span>
                                     }
-                                    صدور صورتحساب آن‌ها مسدود است.
+                                    اعداد این دستگاه‌ها از ضریب کالیبراسیون دستی خودشان می‌آید و معتبر است؛
+                                    گواهی مرجع فقط یک مهر اختیاری است و هنگام صدور صورتحساب، پذیرش دستی ثبت می‌شود.
                                 </span>
                             }
                             else
                             {
-                                <span>همهٔ دستگاه‌ها کالیبراسیون معتبر دارند و داده‌شان قابل صورتحساب است.</span>
+                                <span>همهٔ دستگاه‌ها گواهی کنتور مرجع معتبر دارند.</span>
                             }
                         </div>
                     </div>
                 </div>
                 <div class="dash-cal-nums">
-                    <div class="dash-cal-num dash-cal-num--ok"><b>@Fa(_cal.Billable.ToString())</b><span>قابل صورتحساب</span></div>
-                    <div class="dash-cal-num dash-cal-num--bad"><b>@Fa((_cal.Uncalibrated + _cal.Expired).ToString())</b><span>مسدود</span></div>
+                    <div class="dash-cal-num dash-cal-num--ok"><b>@Fa(_cal.Billable.ToString())</b><span>گواهی معتبر</span></div>
+                    <div class="dash-cal-num dash-cal-num--bad"><b>@Fa((_cal.Uncalibrated + _cal.Expired).ToString())</b><span>بدون گواهی / منقضی</span></div>
                 </div>
-                <a href="/calibration" class="dash-cal-action">بررسی و تأیید ←</a>
+                <a href="/calibration" class="dash-cal-action">بررسی ضرایب و گواهی ←</a>
             </div>
 
             @if (_cal.RecentAudits.Count > 0)
@@ -112,71 +142,92 @@
     }
 
     @* ── Hero: Energy Monitoring ── *@
-    <div class="dash-hero" @onclick="GoToMonitoring" role="button" tabindex="0">
-        <div class="dash-hero-bg"></div>
-        <div class="dash-hero-content">
-            <div class="dash-hero-icon">📊</div>
-            <div class="dash-hero-text">
-                <h2 class="dash-hero-title">پایش انرژی</h2>
-                <p class="dash-hero-desc">مشاهده لحظه‌ای مصرف، صورتحساب، نمودارهای تحلیلی و گزارش‌های دوره‌ای</p>
-            </div>
-            <div class="dash-hero-action">
-                <span class="dash-hero-btn">ورود به پایش انرژی</span>
-                <span class="dash-hero-arrow">←</span>
+    @if (Auth.HasPermission(PermissionCodes.MonitorView))
+    {
+        <div class="dash-hero" @onclick="GoToMonitoring" role="button" tabindex="0">
+            <div class="dash-hero-bg"></div>
+            <div class="dash-hero-content">
+                <div class="dash-hero-icon">📊</div>
+                <div class="dash-hero-text">
+                    <h2 class="dash-hero-title">پایش انرژی</h2>
+                    <p class="dash-hero-desc">مشاهده لحظه‌ای مصرف، صورتحساب، نمودارهای تحلیلی و گزارش‌های دوره‌ای</p>
+                </div>
+                <div class="dash-hero-action">
+                    <span class="dash-hero-btn">ورود به پایش انرژی</span>
+                    <span class="dash-hero-arrow">←</span>
+                </div>
             </div>
         </div>
-    </div>
+    }
 
     @* ── Feature Grid ── *@
-    <div class="dash-feat-title">
-        <span class="dash-feat-title-icon">🚀</span>
-        <span>سایر بخش‌های مدیریتی</span>
-    </div>
-    <div class="dash-feats">
-        @foreach (var f in _features)
-        {
-            <a href="@f.Href" class="dash-feat @f.CssClass">
-                <div class="dash-feat-icon">@f.Icon</div>
-                <div class="dash-feat-body">
-                    <div class="dash-feat-name">@f.Name</div>
-                    <div class="dash-feat-desc">@f.Desc</div>
-                </div>
-                <div class="dash-feat-arrow">←</div>
-            </a>
-        }
-    </div>
+    @if (_features.Count > 0)
+    {
+        <div class="dash-feat-title">
+            <span class="dash-feat-title-icon">🚀</span>
+            <span>سایر بخش‌های مدیریتی</span>
+        </div>
+        <div class="dash-feats">
+            @foreach (var f in _features)
+            {
+                <a href="@f.Href" class="dash-feat @f.CssClass">
+                    <div class="dash-feat-icon">@f.Icon</div>
+                    <div class="dash-feat-body">
+                        <div class="dash-feat-name">@f.Name</div>
+                        <div class="dash-feat-desc">@f.Desc</div>
+                    </div>
+                    <div class="dash-feat-arrow">←</div>
+                </a>
+            }
+        </div>
+    }
 </div>
 
 @code {
     private int _deviceCount, _centerCount, _alarmCount, _userCount;
     private CalSummaryDto? _cal;
 
-    private record DashFeature(string Icon, string Name, string Desc, string Href, string CssClass);
+    private record DashFeature(string Icon, string Name, string Desc, string Href, string CssClass, string Permission);
 
-    private List<DashFeature> _features => new()
+    private static readonly List<DashFeature> AllFeatures = new()
     {
-        new("🗺️", "مناطق", "مدیریت مناطق جغرافیایی", "/regions", "dash-feat--blue"),
-        new("📍", "استان‌ها", "مدیریت استان‌های هر منطقه", "/provinces", "dash-feat--coral"),
-        new("🏙️", "شهرها", "مدیریت شهرهای هر استان", "/cities", "dash-feat--purple"),
-        new("🏢", "مراکز", "ثبت و مدیریت مراکز مصرف", "/centers", "dash-feat--green"),
-        new("📁", "گروه دستگاه", "دسته‌بندی دستگاه‌های اندازه‌گیری", "/device-groups", "dash-feat--gold"),
-        new("📟", "دستگاه‌ها", "مدیریت دستگاه‌های متصل", "/devices", "dash-feat--blue"),
-        new("⚙", "تنظیمات", "پیکربندی پارامترهای دستگاه", "/config", "dash-feat--coral"),
-        new("🔔", "هشدارها", "رویدادها و آلارم‌های ثبت‌شده", "/alarms", "dash-feat--red"),
-        new("💰", "تعرفه‌ها", "مدیریت نرخ‌ها و تعرفه‌های انرژی", "/billing/tariffs", "dash-feat--gold"),
-        new("🧾", "صورتحساب", "محاسبه و صدور صورتحساب", "/billing", "dash-feat--green"),
-        new("📈", "گزارش مصرف", "تحلیل و مقایسه مصرف انرژی", "/reports", "dash-feat--purple"),
-        new("⛔", "محدودیت مصرف", "تعیین سقف مصرف مجاز", "/limits", "dash-feat--red"),
-        new("📰", "اخبار", "مدیریت اخبار و اطلاعیه‌ها", "/news/manage", "dash-feat--blue"),
-        new("🖼", "اسلایدر", "مدیریت تصاویر صفحه اصلی", "/sliders/manage", "dash-feat--green"),
+        new("🗺️", "مناطق", "مدیریت مناطق جغرافیایی", "/regions", "dash-feat--blue", PermissionCodes.CenterManage),
+        new("📍", "استان‌ها", "مدیریت استان‌های هر منطقه", "/provinces", "dash-feat--coral", PermissionCodes.CenterManage),
+        new("🏙️", "شهرها", "مدیریت شهرهای هر استان", "/cities", "dash-feat--purple", PermissionCodes.CenterManage),
+        new("🏢", "مراکز", "ثبت و مدیریت مراکز مصرف", "/centers", "dash-feat--green", PermissionCodes.CenterManage),
+        new("📁", "گروه دستگاه", "دسته‌بندی دستگاه‌های اندازه‌گیری", "/device-groups", "dash-feat--gold", PermissionCodes.GroupManage),
+        new("📟", "دستگاه‌ها", "مدیریت دستگاه‌های متصل", "/devices", "dash-feat--blue", PermissionCodes.DeviceView),
+        new("⚙", "تنظیمات", "پیکربندی پارامترهای دستگاه", "/config", "dash-feat--coral", PermissionCodes.ConfigView),
+        new("🔔", "هشدارها", "رویدادها و آلارم‌های ثبت‌شده", "/alarms", "dash-feat--red", PermissionCodes.AlarmView),
+        new("💰", "تعرفه‌ها", "مدیریت نرخ‌ها و تعرفه‌های انرژی", "/billing/tariffs", "dash-feat--gold", PermissionCodes.BillingView),
+        new("🧾", "صورتحساب", "محاسبه و صدور صورتحساب", "/billing", "dash-feat--green", PermissionCodes.BillingView),
+        new("📈", "گزارش مصرف", "تحلیل و مقایسه مصرف انرژی", "/reports", "dash-feat--purple", PermissionCodes.ReportView),
+        new("⛔", "محدودیت مصرف", "تعیین سقف مصرف مجاز", "/limits", "dash-feat--red", PermissionCodes.LimitView),
+        new("📰", "اخبار", "مدیریت اخبار و اطلاعیه‌ها", "/news/manage", "dash-feat--blue", PermissionCodes.ContentManage),
+        new("🖼", "اسلایدر", "مدیریت تصاویر صفحه اصلی", "/sliders/manage", "dash-feat--green", PermissionCodes.ContentManage),
     };
 
+    private List<DashFeature> _features => AllFeatures.Where(f => Auth.HasPermission(f.Permission)).ToList();
+
     private void GoToMonitoring() => Nav.NavigateTo("/monitoring");
+
+    private int DeviceCount(Guid centerId) => Workspace.Devices.Count(d => d.CenterId == centerId);
+
+    private string CenterHref(Guid centerId)
+        => Nav.GetUriWithQueryParameters("/devices", new Dictionary<string, object?>
+        {
+            ["center"] = centerId.ToString()
+        });
 
     protected override async Task OnInitializedAsync()
     {
         if (Auth.IsLoggedIn) await LoadStats();
-        if (Auth.IsInRole("Admin")) await LoadCalibration();
+        if (Auth.HasPermission(PermissionCodes.CalibrationView)) await LoadCalibration();
+        if (Auth.HasPermission(PermissionCodes.DeviceView))
+        {
+            await Workspace.EnsureLoadedAsync();
+            StateHasChanged();
+        }
     }
 
     private async Task LoadCalibration()
@@ -187,22 +238,28 @@
 
     private async Task LoadStats()
     {
+        // Every count is fetched only when the account may read that endpoint, and each
+        // one fails on its own: a forbidden call must not blank the whole dashboard.
+        if (Auth.HasPermission(PermissionCodes.DeviceView))
+            _deviceCount = await CountAsync("api/v2/devices", "isActive", true);
+        _centerCount = await CountAsync("api/v2/centers", "isActive", true);
+        if (Auth.HasPermission(PermissionCodes.AlarmView))
+            _alarmCount = await CountAsync("api/v2/alarms", "isResolved", false);
+        if (Auth.HasPermission(PermissionCodes.UserManage))
+            _userCount = await CountAsync("api/v2/users", null, false);
+        StateHasChanged();
+    }
+
+    private async Task<int> CountAsync(string url, string? property, bool expected)
+    {
         try
         {
-            var devTask = Http.GetFromJsonAsync<List<System.Text.Json.JsonElement>>("api/v2/devices");
-            var centTask = Http.GetFromJsonAsync<List<System.Text.Json.JsonElement>>("api/v2/centers");
-            var alarmTask = Http.GetFromJsonAsync<List<System.Text.Json.JsonElement>>("api/v2/alarms");
-            var userTask = Http.GetFromJsonAsync<List<System.Text.Json.JsonElement>>("api/v2/users");
-
-            await Task.WhenAll(devTask, centTask, alarmTask, userTask);
-
-            if (devTask.Result is { } d) _deviceCount = d.Count(x => x.TryGetProperty("isActive", out var a) && a.GetBoolean());
-            if (centTask.Result is { } c) _centerCount = c.Count(x => x.TryGetProperty("isActive", out var a) && a.GetBoolean());
-            if (alarmTask.Result is { } a) _alarmCount = a.Count(x => x.TryGetProperty("isResolved", out var r) && !r.GetBoolean());
-            if (userTask.Result is { } u) _userCount = u.Count;
+            var list = await Http.GetFromJsonAsync<List<System.Text.Json.JsonElement>>(url);
+            if (list is null) return 0;
+            if (property is null) return list.Count;
+            return list.Count(x => x.TryGetProperty(property, out var v) && v.GetBoolean() == expected);
         }
-        catch { }
-        StateHasChanged();
+        catch { return 0; }
     }
 
     private static string AuditLabel(string action) => action.ToUpperInvariant() switch
@@ -268,6 +325,22 @@
 .dash-welcome-role{flex-shrink:0}
 .dash-role-badge{display:inline-block;padding:4px 16px;border-radius:20px;background:rgba(255,255,255,.1);color:rgba(255,255,255,.85);font-size:11px;font-weight:700;border:1px solid rgba(255,255,255,.15);backdrop-filter:blur(4px)}
 .dash-stats{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:12px;margin-bottom:24px}
+.dash-centers{background:var(--bg-card);border:1px solid var(--border);border-radius:16px;padding:16px 16px 14px;margin-bottom:24px}
+.dash-centers-h{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px;flex-wrap:wrap}
+.dash-centers-t{font-size:14px;font-weight:800;color:var(--text)}
+.dash-centers-all{font-size:12px;font-weight:700;color:var(--blue)}
+.dash-centers-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px}
+.dash-center{display:flex;flex-direction:column;gap:6px;padding:12px 14px;border:1px solid var(--border);border-radius:12px;background:var(--bg-alt);text-decoration:none;transition:all .2s}
+.dash-center:hover{border-color:var(--blue);background:var(--bg-card);box-shadow:0 3px 14px rgba(59,130,246,.1);transform:translateY(-1px)}
+.dash-center-h{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.dash-center-n{font-size:13px;font-weight:700;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dash-center-b{font-size:10px;font-weight:700;padding:1px 8px;border-radius:10px;white-space:nowrap}
+.dash-center-b.on{background:var(--green-bg);color:var(--green-dark)}
+.dash-center-b.off{background:var(--bg);color:var(--text-muted)}
+.dash-center-meta{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;color:var(--text-secondary)}
+.dash-center-code{font-family:ui-monospace,monospace;font-size:11px;color:var(--text-muted)}
+.dash-center-cnt{font-weight:700;color:var(--text-secondary)}
+.dash-center-go{font-size:11px;font-weight:700;color:var(--blue)}
 .dash-stat{background:var(--bg-card);border:1px solid var(--border);border-radius:14px;padding:16px;display:flex;align-items:center;gap:14px;transition:all .25s}
 .dash-stat:hover{border-color:var(--blue);box-shadow:0 4px 20px rgba(59,130,246,.08);transform:translateY(-2px)}
 .dash-stat-icon{width:44px;height:44px;border-radius:12px;display:flex;align-items:center;justify-content:center;font-size:20px;flex-shrink:0}

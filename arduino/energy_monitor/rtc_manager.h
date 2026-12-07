@@ -10,7 +10,7 @@
 #define RTC_SDA 18
 #define RTC_SCL 5
 #define IRAN_OFFSET 12600  // +3:30 in seconds
-#define NTP_TIMEOUT_MS 15000
+#define NTP_TIMEOUT_MS 8000
 #define NTP_POLL_MS 200
 
 class RtcManager {
@@ -160,8 +160,8 @@ public:
         int gh = dt.hour(), gmi = dt.minute();
         JalaliDate j = _gregToJalali(gy, gm, gd);
         char buf[24];
-        snprintf(buf, sizeof(buf), "%04d/%02d/%02d %02d:%02d",
-            j.year, j.month, j.day, gh, gmi);
+        snprintf(buf, sizeof(buf), "%04d/%02d/%02d %02d:%02d:%02d",
+            j.year, j.month, j.day, gh, gmi, (int)dt.second());
         return String(buf);
     }
 

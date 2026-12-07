@@ -1,0 +1,1084 @@
+@page "/firmware"
+@using System.Net.Http.Headers
+@using System.Text.Json
+@using EnergyMonitor.Domain.Security
+@implements IDisposable
+@inject HttpClient Http
+@inject NavigationManager Nav
+@inject AuthService Auth
+@inject ToastService Toast
+
+<div class="fw-page">
+    <div class="fw-top">
+        <div class="fw-top-l">
+            <span class="fw-ico">🧩</span>
+            <div>
+                <h2 class="fw-title">مدیریت فریمور</h2>
+                <div class="fw-sub">نسخهٔ هر دستگاه مستقیم از سخت‌افزار خوانده می‌شود، نه از حدس سرور</div>
+            </div>
+        </div>
+        <div class="fw-top-r">
+            <button class="fw-btn" @onclick="() => LoadAsync(true)" disabled="@_loading" title="دریافت وضعیت تازه">
+                ↻ @(_loading ? "در حال دریافت…" : "به‌روزرسانی")
+            </button>
+            @if (Auth.HasPermission(PermissionCodes.FirmwareDeploy) && HasAnyActive)
+            {
+                <button class="fw-btn fw-btn-primary" @onclick="AskBulk" disabled="@(_busy || _overview is null)">
+                    ⬆️ به‌روزرسانی همهٔ دستگاه‌های قدیمی
+                </button>
+            }
+        </div>
+    </div>
+
+    @if (!Auth.HasPermission(PermissionCodes.FirmwareView))
+    {
+        <div class="fw-empty">
+            <div class="fw-empty-ico">🔒</div>
+            <div class="fw-empty-t">دسترسی به مدیریت فریمور ندارید</div>
+            <div class="fw-empty-d">برای مشاهدهٔ این صفحه مجوز «مشاهده فریمور» لازم است.</div>
+        </div>
+    }
+    else if (_loading && _overview is null)
+    {
+        <div class="fw-empty"><div class="fw-empty-t">در حال دریافت وضعیت فریمور…</div></div>
+    }
+    else if (_overview is not null)
+    {
+        @* ---------- summary ---------- *@
+        <div class="fw-stats">
+            <div class="fw-stat">
+                <div class="fw-stat-n">@_overview.Stats.Total</div>
+                <div class="fw-stat-l">کل دستگاه‌ها</div>
+            </div>
+            <div class="fw-stat fw-stat--ok">
+                <div class="fw-stat-n">@_overview.Stats.UpToDate</div>
+                <div class="fw-stat-l">به‌روز</div>
+            </div>
+            <div class="fw-stat fw-stat--warn">
+                <div class="fw-stat-n">@_overview.Stats.Outdated</div>
+                <div class="fw-stat-l">نیازمند به‌روزرسانی</div>
+            </div>
+            <div class="fw-stat">
+                <div class="fw-stat-n">@_overview.Stats.Unknown</div>
+                <div class="fw-stat-l">نسخه نامشخص</div>
+            </div>
+            <div class="fw-stat fw-stat--busy">
+                <div class="fw-stat-n">@_overview.Stats.Updating</div>
+                <div class="fw-stat-l">در حال به‌روزرسانی</div>
+            </div>
+            <div class="fw-stat fw-stat--err">
+                <div class="fw-stat-n">@_overview.Stats.Failed7d</div>
+                <div class="fw-stat-l">خطای ۷ روز اخیر</div>
+            </div>
+        </div>
+
+        <div class="fw-active">
+            @* One row per board: a D1 meter and a classic meter have separate channels, so
+               a single "active version" banner would always be wrong for one of them. *@
+            @foreach (var board in _overview.Boards)
+            {
+                <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:6px">
+                    <span class="fw-badge na">@board.Board</span>
+                    @if (board.Active is ReleaseDto active)
+                    {
+                        <span class="fw-active-l">نسخهٔ فعال:</span>
+                        <span class="fw-ver fw-ver--active ltr">@active.Version</span>
+                        <span class="fw-active-meta">@FormatBytes(active.SizeBytes) · فعال‌شده @active.ActivatedAt.ToPersianDateTime()</span>
+                    }
+                    else
+                    {
+                        <span class="fw-active-l">نسخهٔ فعالی ندارد — فایل همین برد را بارگذاری و فعال کنید.</span>
+                    }
+                </div>
+            }
+            @if (HasOpenJobs)
+            {
+                <span class="fw-live"><span class="fw-live-dot"></span> به‌روزرسانی در جریان است — این صفحه خودکار تازه می‌شود</span>
+            }
+        </div>
+
+        @if (Auth.HasPermission(PermissionCodes.FirmwareManage))
+        {
+            @* ---------- upload ---------- *@
+            <div class="fw-panel">
+                <div class="fw-panel-h">
+                    <span class="fw-panel-t">بارگذاری نسخهٔ جدید</span>
+                    <span class="fw-panel-s">برد را انتخاب کنید؛ سرور بررسی می‌کند فایل واقعاً به همان برد تعلق دارد و در کانال همان برد فعال می‌کند · حداکثر ۸ مگابایت</span>
+                </div>
+                <div class="fw-upload">
+                    <div class="fw-field">
+                        <label for="fw-board">نوع برد</label>
+                        <select id="fw-board" class="fw-input" @bind="_newBoardId">
+                            <option value="">انتخاب برد…</option>
+                            @foreach (var b in _overview.Boards.Where(x => x.IsActive))
+                            {
+                                <option value="@b.BoardTypeId">@b.Board</option>
+                            }
+                        </select>
+                    </div>
+                    <div class="fw-field">
+                        <label for="fw-version">نسخه</label>
+                        <input id="fw-version" class="fw-input ltr" @bind="_newVersion" placeholder="8.2" />
+                    </div>
+                    <div class="fw-field fw-field--wide">
+                        <label for="fw-notes">توضیح (اختیاری)</label>
+                        <input id="fw-notes" class="fw-input" @bind="_notes" placeholder="مثلاً: اصلاح خواندن فاز B" />
+                    </div>
+                    <div class="fw-field">
+                        <label>فایل فریمور</label>
+                        <InputFile OnChange="OnFileSelected" accept=".bin,application/octet-stream" class="fw-file" />
+                        @if (_uploadFile is not null)
+                        {
+                            <div class="fw-file-name ltr">@_uploadFile.Name · @FormatBytes(_uploadFile.Size)</div>
+                        }
+                    </div>
+                    <label class="fw-check">
+                        <input type="checkbox" @bind="_activateNow" />
+                        <span>بلافاصله فعال شود</span>
+                    </label>
+                    <button class="fw-btn fw-btn-primary" @onclick="UploadAsync" disabled="@(_uploading || _newBoardId is null)">
+                        @(_uploading ? "در حال بارگذاری…" : "⬆️ بارگذاری")
+                    </button>
+                </div>
+            </div>
+        }
+
+        @* ---------- releases ---------- *@
+        <div class="fw-panel">
+            <div class="fw-panel-h">
+                <span class="fw-panel-t">نسخه‌های بارگذاری‌شده</span>
+                <span class="fw-panel-s">@_overview.Releases.Count نسخه</span>
+            </div>
+            @if (_overview.Releases.Count == 0)
+            {
+                <div class="fw-none">هنوز نسخه‌ای بارگذاری نشده است.</div>
+            }
+            else
+            {
+                <div class="fw-table-wrap">
+                    <table class="fw-table">
+                        <thead>
+                            <tr>
+                                <th>نسخه</th>
+                                <th>حجم</th>
+                                <th>SHA-256</th>
+                                <th>ثبت</th>
+                                <th>وضعیت</th>
+                                <th>عملیات</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @foreach (var r in _overview.Releases)
+                            {
+                                <tr class="@(r.IsActive ? "is-active" : "")">
+                                    <td>
+                                        <span class="fw-ver ltr">@r.Version</span>
+                                        @if (!string.IsNullOrWhiteSpace(r.Board))
+                                        {
+                                            <span class="fw-badge na">@r.Board</span>
+                                        }
+                                        @if (!string.IsNullOrWhiteSpace(r.Notes))
+                                        {
+                                            <div class="fw-by">@r.Notes</div>
+                                        }
+                                    </td>
+                                    <td>@FormatBytes(r.SizeBytes)</td>
+                                    <td><code class="fw-sha ltr" title="@r.Sha256">@ShortSha(r.Sha256)</code></td>
+                                    <td class="fw-td-meta">
+                                        @r.CreatedAt.ToPersianDateTime()
+                                        @if (!string.IsNullOrWhiteSpace(r.CreatedBy))
+                                        {
+                                            <span class="fw-by"> · @r.CreatedBy</span>
+                                        }
+                                    </td>
+                                    <td>
+                                        @if (r.IsActive)
+                                        {
+                                            <span class="fw-badge ok">فعال</span>
+                                        }
+                                        else
+                                        {
+                                            <span class="fw-badge na">غیرفعال</span>
+                                        }
+                                    </td>
+                                    <td class="fw-td-acts">
+                                        @if (Auth.HasPermission(PermissionCodes.FirmwareManage))
+                                        {
+                                            @if (!r.IsActive)
+                                            {
+                                                <button class="fw-btn-xs" @onclick="() => AskActivate(r)" disabled="@_busy">فعال‌سازی</button>
+                                                <button class="fw-btn-xs fw-btn-danger" @onclick="() => AskDelete(r)" disabled="@_busy">حذف</button>
+                                            }
+                                            else
+                                            {
+                                                <a class="fw-btn-xs" href="@r.FilePath" target="_blank" rel="noopener">دانلود</a>
+                                            }
+                                        }
+                                    </td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </div>
+            }
+        </div>
+
+        @* ---------- fleet ---------- *@
+        <div class="fw-panel">
+            <div class="fw-panel-h">
+                <span class="fw-panel-t">وضعیت دستگاه‌ها</span>
+                <span class="fw-panel-s">@FilteredDevices.Count از @_overview.Devices.Count دستگاه</span>
+            </div>
+
+            <div class="fw-tools">
+                <div class="fw-search">
+                    <span class="fw-search-ico">🔍</span>
+                    <input class="fw-search-in" type="search" placeholder="جستجوی شماره، نام یا مرکز…"
+                           @bind="_search" @bind:event="oninput" />
+                    @if (_search.Length > 0)
+                    {
+                        <button class="fw-search-x" @onclick="ClearSearch">×</button>
+                    }
+                </div>
+                <div class="fw-chips">
+                    <button class="fw-chip @(_stateFilter == "" ? "on" : "")" @onclick='() => _stateFilter = ""'>همه</button>
+                    <button class="fw-chip @(_stateFilter == "outdated" ? "on" : "")" @onclick='() => _stateFilter = "outdated"'>قدیمی</button>
+                    <button class="fw-chip @(_stateFilter == "current" ? "on" : "")" @onclick='() => _stateFilter = "current"'>به‌روز</button>
+                    <button class="fw-chip @(_stateFilter == "unknown" ? "on" : "")" @onclick='() => _stateFilter = "unknown"'>نامشخص</button>
+                    <button class="fw-chip @(_stateFilter == "updating" ? "on" : "")" @onclick='() => _stateFilter = "updating"'>در حال به‌روزرسانی</button>
+                </div>
+                @if (CenterChips.Count > 0)
+                {
+                    <select class="fw-select" @bind="_centerFilter">
+                        <option value="">همهٔ مراکز</option>
+                        @foreach (var c in CenterChips)
+                        {
+                            <option value="@c.Id">@c.Name</option>
+                        }
+                    </select>
+                }
+                <select class="fw-select" @bind="_bulkBoardId" title="محدودکردن به‌روزرسانی گروهی به یک برد">
+                    <option value="">همهٔ بردها</option>
+                    @foreach (var b in _overview.Boards.Where(x => x.IsActive))
+                    {
+                        <option value="@b.BoardTypeId">@b.Board</option>
+                    }
+                </select>
+            </div>
+
+            @if (FilteredDevices.Count == 0)
+            {
+                <div class="fw-none">دستگاهی با این فیلتر پیدا نشد.</div>
+            }
+            else
+            {
+                <div class="fw-table-wrap">
+                    <table class="fw-table fw-table--fleet">
+                        <thead>
+                            <tr>
+                                <th>دستگاه</th>
+                                <th>مرکز</th>
+                                <th>برد</th>
+                                <th>نسخه</th>
+                                <th>وضعیت</th>
+                                <th>آخرین گزارش</th>
+                                <th>فرآیند</th>
+                                <th>عملیات</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @foreach (var d in FilteredDevices)
+                            {
+                                var open = OpenJob(d);
+                                <tr>
+                                    <td>
+                                        <div class="fw-dev-id ltr">@d.DeviceId</div>
+                                        @if (!string.IsNullOrWhiteSpace(d.DisplayName))
+                                        {
+                                            <div class="fw-dev-name">@d.DisplayName</div>
+                                        }
+                                    </td>
+                                    <td class="fw-td-meta">@d.CenterName</td>
+                                    <td>
+                                        <span class="fw-badge na">@d.Board</span>
+                                        @if (d.BoardMismatch)
+                                        {
+                                            <span class="fw-badge err" title="تگ گزارش‌شدهٔ دستگاه با برد انتخابی سازگار نیست">تگ ناسازگار</span>
+                                        }
+                                        @if (!string.IsNullOrWhiteSpace(d.HardwareTag))
+                                        {
+                                            <div class="fw-by ltr">@d.HardwareTag</div>
+                                        }
+                                    </td>
+                                    <td>
+                                        @if (string.IsNullOrWhiteSpace(d.FirmwareVersion))
+                                        {
+                                            <span class="fw-na">—</span>
+                                        }
+                                        else
+                                        {
+                                            <span class="fw-ver ltr">@d.FirmwareVersion</span>
+                                        }
+                                    </td>
+                                    <td><span class="fw-badge @StateClass(d.State)">@StateText(d.State)</span></td>
+                                    <td class="fw-td-meta">
+                                        @if (d.FirmwareReportedAt is DateTime rep)
+                                        {
+                                            <span>@rep.ToPersianDateTime()</span>
+                                        }
+                                        else
+                                        {
+                                            <span class="fw-na">هنوز گزارشی نرسیده</span>
+                                        }
+                                    </td>
+                                    <td>
+                                        @if (d.Job is JobDto job)
+                                        {
+                                            <div class="fw-job @JobClass(job.Status)">
+                                                <span class="fw-badge @JobClass(job.Status)">@JobText(job.Status)</span>
+                                                <span class="fw-job-arrow ltr">@(string.IsNullOrWhiteSpace(job.FromVersion) ? "?" : job.FromVersion) → @job.TargetVersion</span>
+                                                @if (IsOpen(job.Status))
+                                                {
+                                                    <span class="fw-spin" aria-hidden="true"></span>
+                                                }
+                                            </div>
+                                            @if (!string.IsNullOrWhiteSpace(job.Error))
+                                            {
+                                                <div class="fw-job-err" title="@job.Error">@job.Error</div>
+                                            }
+                                        }
+                                        else
+                                        {
+                                            <span class="fw-na">—</span>
+                                        }
+                                    </td>
+                                    <td class="fw-td-acts">
+                                        @if (Auth.HasPermission(PermissionCodes.FirmwareDeploy))
+                                        {
+                                            @if (open)
+                                            {
+                                                <button class="fw-btn-xs fw-btn-danger" @onclick="() => AskCancel(d)" disabled="@_busy">لغو</button>
+                                            }
+                                            else
+                                            {
+                                                var target = ActiveFor(d.Model);
+                                                var canUpdate = target is not null && d.IsActive && d.State != "current" && !d.BoardMismatch;
+                                                <button class="fw-btn-xs fw-btn-primary" @onclick="() => AskUpdate(d)"
+                                                        disabled="@(_busy || !canUpdate)"
+                                                        title="@UpdateHint(d)">به‌روزرسانی</button>
+                                            }
+                                        }
+                                        <a class="fw-btn-xs" href="@DeviceHref("/monitoring", d)">پایش</a>
+                                    </td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </div>
+            }
+        </div>
+
+        @* ---------- history ---------- *@
+        <div class="fw-panel">
+            <div class="fw-panel-h">
+                <span class="fw-panel-t">تاریخچهٔ به‌روزرسانی‌ها</span>
+                <span class="fw-panel-s">۱۰۰ مورد آخر · نسخهٔ قبلی و جدید برای هر دستگاه</span>
+            </div>
+            @if (_overview.Jobs.Count == 0)
+            {
+                <div class="fw-none">هنوز به‌روزرسانی‌ای انجام نشده است.</div>
+            }
+            else
+            {
+                <div class="fw-table-wrap">
+                    <table class="fw-table">
+                        <thead>
+                            <tr>
+                                <th>زمان</th>
+                                <th>دستگاه</th>
+                                <th>مسیر نسخه</th>
+                                <th>نتیجه</th>
+                                <th>کاربر</th>
+                                <th>توضیح</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @foreach (var j in _overview.Jobs)
+                            {
+                                <tr>
+                                    <td class="fw-td-meta">@j.CreatedAt.ToPersianDateTime()</td>
+                                    <td class="ltr">@j.DeviceId</td>
+                                    <td class="ltr">
+                                        @(string.IsNullOrWhiteSpace(j.FromVersion) ? "?" : j.FromVersion)
+                                        <span class="fw-dim">→</span>
+                                        @j.TargetVersion
+                                    </td>
+                                    <td><span class="fw-badge @JobClass(j.Status)">@JobText(j.Status)</span></td>
+                                    <td class="fw-td-meta">@(string.IsNullOrWhiteSpace(j.CreatedBy) ? "—" : j.CreatedBy)</td>
+                                    <td class="fw-job-err" title="@(j.Error ?? j.Message)">@(j.Error ?? j.Message ?? "—")</td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </div>
+            }
+        </div>
+    }
+    else
+    {
+        <div class="fw-empty">
+            <div class="fw-empty-ico">⚠️</div>
+            <div class="fw-empty-t">دریافت وضعیت فریمور ممکن نشد</div>
+            <button class="fw-btn fw-btn-primary" @onclick="() => LoadAsync(true)">تلاش دوباره</button>
+        </div>
+    }
+</div>
+
+@* ---------- confirm modal ---------- *@
+@if (_confirmAction is not null)
+{
+    <div class="fw-overlay" @onclick="CloseConfirm">
+        <div class="fw-modal" @onclick:stopPropagation>
+            <div class="fw-modal-h">@_confirmTitle</div>
+            <div class="fw-modal-b">@_confirmText</div>
+            <div class="fw-modal-f">
+                <button class="fw-btn" @onclick="CloseConfirm" disabled="@_busy">انصراف</button>
+                <button class="fw-btn fw-btn-primary" @onclick="RunConfirm" disabled="@_busy">
+                    @(_busy ? "در حال اجرا…" : "تأیید")
+                </button>
+            </div>
+        </div>
+    </div>
+}
+
+@code {
+    [Microsoft.AspNetCore.Components.SupplyParameterFromQuery(Name = "center")]
+    public Guid? CenterQuery { get; set; }
+
+    [Microsoft.AspNetCore.Components.SupplyParameterFromQuery(Name = "device")]
+    public string? DeviceQuery { get; set; }
+
+    private FirmwareOverview? _overview;
+    private bool _loading;
+    private bool _uploading;
+    private bool _busy;
+
+    private string _search = "";
+    private string _stateFilter = "";
+    private Guid? _centerFilter;
+
+    private string _newVersion = "";
+    private string _notes = "";
+    private bool _activateNow = true;
+    private Guid? _newBoardId;
+    private Guid? _bulkBoardId;
+    private IBrowserFile? _uploadFile;
+
+    private string? _confirmTitle;
+    private string? _confirmText;
+    private Func<Task>? _confirmAction;
+
+    private CancellationTokenSource? _cts;
+
+    private bool HasOpenJobs => _overview?.Stats.Updating > 0;
+
+    /// <summary>True when at least one board channel has an active release.</summary>
+    private bool HasAnyActive => _overview?.Boards.Any(b => b.Active is not null) == true;
+
+    /// <summary>The active release of one board's channel (null when it has none).</summary>
+    private ReleaseDto? ActiveFor(string? model)
+        => _overview?.Boards.FirstOrDefault(b =>
+               string.Equals(b.Model, model, StringComparison.OrdinalIgnoreCase))?.Active;
+
+    private List<CenterOption> CenterChips
+        => _overview?.Devices
+            .Where(d => !string.IsNullOrWhiteSpace(d.CenterName))
+            .GroupBy(d => d.CenterId)
+            .Select(g => new CenterOption { Id = g.Key, Name = g.First().CenterName })
+            .OrderBy(c => c.Name, StringComparer.CurrentCulture)
+            .ToList() ?? new();
+
+    private List<DeviceRow> FilteredDevices
+    {
+        get
+        {
+            if (_overview is null) return new();
+            IEnumerable<DeviceRow> query = _overview.Devices;
+
+            if (_centerFilter is Guid centerId)
+                query = query.Where(d => d.CenterId == centerId);
+
+            query = _stateFilter switch
+            {
+                "updating" => query.Where(d => d.Job?.Status is string js && IsOpen(js)),
+                "current" => query.Where(d => d.State == "current"),
+                "outdated" => query.Where(d => d.State == "outdated"),
+                "unknown" => query.Where(d => d.State == "unknown"),
+                _ => query
+            };
+
+            var term = _search.Trim();
+            if (term.Length > 0)
+            {
+                query = query.Where(d =>
+                    d.DeviceId.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                    d.DisplayName.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                    d.CenterName.Contains(term, StringComparison.OrdinalIgnoreCase));
+            }
+
+            return query.ToList();
+        }
+    }
+
+    protected override void OnParametersSet()
+    {
+        _centerFilter = CenterQuery;
+        if (!string.IsNullOrWhiteSpace(DeviceQuery)) _search = DeviceQuery!;
+    }
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (!Auth.HasPermission(PermissionCodes.FirmwareView)) return;
+
+        await LoadAsync();
+        _cts = new CancellationTokenSource();
+        _ = AutoRefreshAsync(_cts.Token);
+    }
+
+    private async Task AutoRefreshAsync(CancellationToken ct)
+    {
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                // Fast cadence only while something is actually happening: a job moves
+                // through Delivered → Rebooting → Succeeded within a minute or two.
+                await Task.Delay(TimeSpan.FromSeconds(HasOpenJobs ? 5 : 20), ct);
+                if (ct.IsCancellationRequested) break;
+                if (_loading || _uploading || _busy) continue;
+                await InvokeAsync(() => LoadAsync());
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch { /* a failed poll must never kill the page; the manual button remains */ }
+    }
+
+    private async Task LoadAsync(bool force = false)
+    {
+        if (_loading && !force) return;
+        _loading = true;
+        try
+        {
+            var overview = await Http.GetFromJsonAsync<FirmwareOverview>("api/v2/firmware");
+            if (overview is not null)
+            {
+                _overview = overview;
+                // A deep link can point at a centre this account cannot see; drop the
+                // filter rather than showing an empty page with no explanation.
+                if (_centerFilter is Guid id && _overview.Devices.All(d => d.CenterId != id))
+                    _centerFilter = null;
+            }
+        }
+        catch (Exception ex)
+        {
+            if (_overview is null) Toast.ShowError("دریافت وضعیت فریمور ممکن نشد");
+            Console.WriteLine(ex);
+        }
+        finally
+        {
+            _loading = false;
+            StateHasChanged();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    //  Upload
+    // ------------------------------------------------------------------
+
+    private void OnFileSelected(InputFileChangeEventArgs e)
+    {
+        _uploadFile = e.File;
+        if (_uploadFile is not null)
+        {
+            // Convenience: a file named 8.2.bin (or energy_monitor_8.2.bin) fills the
+            // version field, so the operator cannot upload 8.2 under the label 8.1.
+            var guessed = GuessVersionFromFile(_uploadFile.Name);
+            if (guessed is not null && string.IsNullOrWhiteSpace(_newVersion)) _newVersion = guessed;
+        }
+    }
+
+    private static string? GuessVersionFromFile(string? fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName)) return null;
+        var name = Path.GetFileNameWithoutExtension(fileName);
+        var digits = new string(name.Where(c => char.IsDigit(c) || c == '.').ToArray());
+        return digits.Length > 0 && char.IsDigit(digits[0]) ? digits : null;
+    }
+
+    private async Task UploadAsync()
+    {
+        if (_uploading) return;
+        if (_uploadFile is null)
+        {
+            Toast.ShowWarning("ابتدا فایل .bin را انتخاب کنید");
+            return;
+        }
+        if (_newBoardId is not Guid boardTypeId)
+        {
+            Toast.ShowWarning("نوع برد را انتخاب کنید");
+            return;
+        }
+        var version = _newVersion.Trim();
+        if (version.Length == 0)
+        {
+            Toast.ShowWarning("شمارهٔ نسخه را وارد کنید");
+            return;
+        }
+
+        _uploading = true;
+        StateHasChanged();
+        try
+        {
+            using var content = new MultipartFormDataContent();
+            await using var stream = _uploadFile.OpenReadStream(8 * 1024 * 1024);
+            var filePart = new StreamContent(stream);
+            filePart.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+            content.Add(filePart, "file", _uploadFile.Name);
+            content.Add(new StringContent(version), "version");
+            content.Add(new StringContent(boardTypeId.ToString()), "boardTypeId");
+            if (!string.IsNullOrWhiteSpace(_notes)) content.Add(new StringContent(_notes.Trim()), "notes");
+            content.Add(new StringContent(_activateNow ? "true" : "false"), "activate");
+
+            var resp = await Http.PostAsync("api/v2/firmware/releases", content);
+            if (resp.IsSuccessStatusCode)
+            {
+                var uploaded = await ReadUploadedAsync(resp);
+                var board = string.IsNullOrWhiteSpace(uploaded?.Board) ? "برد تشخیص‌داده‌شده" : uploaded!.Board;
+                if (uploaded is not null && uploaded.IsActive)
+                    Toast.ShowSuccess($"نسخهٔ {uploaded.Version} برای برد «{board}» بارگذاری و فعال شد");
+                else
+                    Toast.ShowSuccess($"نسخهٔ {version} برای برد «{board}» بارگذاری شد (فعال نشد)");
+                _newVersion = "";
+                _notes = "";
+                _uploadFile = null;
+                await LoadAsync(force: true);
+            }
+            else
+            {
+                Toast.ShowError(await ErrorMessageAsync(resp));
+            }
+        }
+        catch (Exception)
+        {
+            Toast.ShowError("بارگذاری فایل ناموفق بود");
+        }
+        finally
+        {
+            _uploading = false;
+            StateHasChanged();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    //  Confirm + actions
+    // ------------------------------------------------------------------
+
+    private void Ask(Func<Task> action, string title, string text)
+    {
+        _confirmAction = action;
+        _confirmTitle = title;
+        _confirmText = text;
+    }
+
+    private void CloseConfirm()
+    {
+        if (_busy) return;
+        _confirmAction = null;
+        _confirmTitle = null;
+        _confirmText = null;
+    }
+
+    private void ClearSearch() => _search = "";
+
+    private async Task RunConfirm()
+    {
+        var action = _confirmAction;
+        if (action is null || _busy) return;
+        _busy = true;
+        try { await action(); }
+        finally
+        {
+            _busy = false;
+            CloseConfirm();
+            StateHasChanged();
+        }
+    }
+
+    private void AskActivate(ReleaseDto r)
+        => Ask(() => ActivateAsync(r), "فعال‌سازی نسخه",
+            $"نسخهٔ {r.Version} به نسخهٔ فعال تبدیل می‌شود و فایل‌های بررسی هنگام بوت هم به‌روزرسانی می‌شوند. ادامه می‌دهید؟");
+
+    private async Task ActivateAsync(ReleaseDto r)
+    {
+        try
+        {
+            var resp = await Http.PostAsync($"api/v2/firmware/releases/{r.Id}/activate", null);
+            if (resp.IsSuccessStatusCode)
+            {
+                Toast.ShowSuccess($"نسخهٔ {r.Version} فعال شد");
+                await LoadAsync(force: true);
+            }
+            else Toast.ShowError(await ErrorMessageAsync(resp));
+        }
+        catch { Toast.ShowError("خطا در فعال‌سازی نسخه"); }
+    }
+
+    private void AskDelete(ReleaseDto r)
+        => Ask(() => DeleteAsync(r), "حذف نسخه",
+            $"نسخهٔ {r.Version} و فایل آن حذف می‌شود. این کار برای نسخهٔ فعال مجاز نیست. ادامه می‌دهید؟");
+
+    private async Task DeleteAsync(ReleaseDto r)
+    {
+        try
+        {
+            var resp = await Http.DeleteAsync($"api/v2/firmware/releases/{r.Id}");
+            if (resp.IsSuccessStatusCode)
+            {
+                Toast.ShowSuccess($"نسخهٔ {r.Version} حذف شد");
+                await LoadAsync(force: true);
+            }
+            else Toast.ShowError(await ErrorMessageAsync(resp));
+        }
+        catch { Toast.ShowError("خطا در حذف نسخه"); }
+    }
+
+    private void AskUpdate(DeviceRow d)
+    {
+        var target = ActiveFor(d.Model)?.Version ?? "—";
+        Ask(() => UpdateAsync(d), "به‌روزرسانی فریمور",
+            $"دستگاه {d.DeviceId} (برد {d.Board}) از نسخهٔ {(string.IsNullOrWhiteSpace(d.FirmwareVersion) ? "نامشخص" : d.FirmwareVersion)} به {target} به‌روزرسانی شود؟ " +
+            "فرمان در پاسخ انتشار بعدی ارسال می‌شود و دستگاه پس از نصب فایل، ری‌استارت می‌کند. نتیجه در همین صفحه نمایش داده می‌شود.");
+    }
+
+    private async Task UpdateAsync(DeviceRow d)
+    {
+        try
+        {
+            var resp = await Http.PostAsJsonAsync($"api/v2/firmware/devices/{d.Id}/update", new { });
+            if (resp.IsSuccessStatusCode)
+            {
+                Toast.ShowSuccess($"فرمان به‌روزرسانی برای {d.DeviceId} ثبت شد");
+                await LoadAsync(force: true);
+            }
+            else Toast.ShowError(await ErrorMessageAsync(resp));
+        }
+        catch { Toast.ShowError("خطا در ارسال فرمان به‌روزرسانی"); }
+    }
+
+    private void AskCancel(DeviceRow d)
+        => Ask(() => CancelAsync(d), "لغو به‌روزرسانی",
+            $"درخواست به‌روزرسانی دستگاه {d.DeviceId} لغو می‌شود. اگر فایل هم‌اکنون در حال دریافت باشد، دستگاه ممکن است با نسخهٔ جدید بالا بیاید. ادامه می‌دهید؟");
+
+    private async Task CancelAsync(DeviceRow d)
+    {
+        try
+        {
+            var resp = await Http.PostAsync($"api/v2/firmware/devices/{d.Id}/cancel", null);
+            if (resp.IsSuccessStatusCode)
+            {
+                Toast.ShowInfo($"درخواست {d.DeviceId} لغو شد");
+                await LoadAsync(force: true);
+            }
+            else Toast.ShowError(await ErrorMessageAsync(resp));
+        }
+        catch { Toast.ShowError("خطا در لغو درخواست"); }
+    }
+
+    private void AskBulk()
+    {
+        var boards = _overview?.Boards.Where(b => b.Active is not null && (_bulkBoardId is null || b.BoardTypeId == _bulkBoardId)).ToList() ?? new();
+        if (boards.Count == 0)
+        {
+            Toast.ShowWarning(_bulkBoardId is null
+                ? "هیچ برد نسخهٔ فعالی ندارد؛ ابتدا فایل همان برد را بارگذاری و فعال کنید"
+                : "برد انتخاب‌شده نسخهٔ فعالی ندارد؛ ابتدا فایل همان برد را بارگذاری و فعال کنید");
+            return;
+        }
+
+        bool InScope(DeviceRow d) => _bulkBoardId is not Guid only || d.BoardTypeId == only;
+        var stale = _overview!.Devices.Count(d => d.IsActive && InScope(d) && d.State != "current" &&
+                                                  !d.BoardMismatch && ActiveFor(d.Model) is not null);
+        var noRelease = _overview.Devices.Count(d => d.IsActive && InScope(d) && ActiveFor(d.Model) is null);
+        if (stale == 0)
+        {
+            Toast.ShowInfo(noRelease > 0
+                ? $"{noRelease} دستگاه برای بردشان نسخهٔ فعال ندارد؛ برای بقیه کاری لازم نیست"
+                : "همهٔ دستگاه‌های فعال در این محدوده روی نسخهٔ فعال برد خودشان هستند");
+            return;
+        }
+
+        var targets = string.Join(" · ", boards.Select(b => $"{b.Board}: {b.Active!.Version}"));
+        Ask(BulkAsync, "به‌روزرسانی گروهی",
+            $"برای {stale} دستگاهی که روی نسخهٔ فعال برد خودشان نیستند، فرمان به‌روزرسانی ثبت می‌شود ({targets}). " +
+            (noRelease > 0 ? $"{noRelease} دستگاه دیگر برای بردشان نسخهٔ فعال ندارد و رد می‌شود. " : "") +
+            "فرمان‌ها هنگام انتشار بعدی هر دستگاه تحویل داده می‌شوند. ادامه می‌دهید؟");
+    }
+
+    private async Task BulkAsync()
+    {
+        try
+        {
+            var resp = await Http.PostAsJsonAsync("api/v2/firmware/bulk", new { boardTypeId = _bulkBoardId });
+            if (resp.IsSuccessStatusCode)
+            {
+                var result = await resp.Content.ReadFromJsonAsync<BulkResult>();
+                if (result is null || result.Queued == 0)
+                    Toast.ShowInfo(result?.Message ?? "دستگاه قدیمی‌ای برای به‌روزرسانی نبود");
+                else if (result.NoRelease > 0 || result.NoBoard > 0 || result.Mismatch > 0)
+                    Toast.ShowWarning($"فرمان برای {result.Queued} دستگاه ثبت شد ({result.Target})؛ " +
+                                      $"{result.NoRelease} بدون نسخهٔ فعال، {result.NoBoard} بدون برد، {result.Mismatch} با تگ ناسازگار رد شدند");
+                else
+                    Toast.ShowSuccess($"فرمان به‌روزرسانی برای {result.Queued} دستگاه ثبت شد ({result.Target})");
+                await LoadAsync(force: true);
+            }
+            else Toast.ShowError(await ErrorMessageAsync(resp));
+        }
+        catch { Toast.ShowError("خطا در به‌روزرسانی گروهی"); }
+    }
+
+    // ------------------------------------------------------------------
+    //  Display helpers
+    // ------------------------------------------------------------------
+
+    private string DeviceHref(string path, DeviceRow d)
+        => Nav.GetUriWithQueryParameters(path, new Dictionary<string, object?>
+        {
+            ["center"] = d.CenterId.ToString(),
+            ["device"] = d.DeviceId
+        });
+
+    private string UpdateHint(DeviceRow d)
+    {
+        if (d.BoardMismatch) return $"تگ گزارش‌شدهٔ دستگاه «{d.HardwareTag}» با برد انتخابی «{d.Board}» سازگار نیست؛ ابتدا نوع برد دستگاه را اصلاح کنید";
+        var target = ActiveFor(d.Model);
+        if (target is null) return $"برای برد «{d.Board}» نسخهٔ فعالی وجود ندارد؛ ابتدا فایل همین برد را فعال کنید";
+        if (!d.IsActive) return "دستگاه غیرفعال است";
+        if (d.State == "current") return "دستگاه از قبل روی نسخهٔ فعال برد خودش است";
+        return $"به‌روزرسانی به {target.Version} (برد {d.Board})";
+    }
+
+    private static bool IsOpen(string? status)
+        => status is "Pending" or "Delivered" or "Rebooting";
+
+    private static bool OpenJob(DeviceRow d) => d.Job?.Status is string js && IsOpen(js);
+
+    private static string StateText(string? state) => state switch
+    {
+        "current" => "به‌روز",
+        "outdated" => "قدیمی",
+        _ => "نامشخص"
+    };
+
+    private static string StateClass(string? state) => state switch
+    {
+        "current" => "ok",
+        "outdated" => "warn",
+        _ => "na"
+    };
+
+    private static string JobText(string? status) => status switch
+    {
+        "Pending" => "در صف ارسال",
+        "Delivered" => "ارسال شد",
+        "Rebooting" => "در حال راه‌اندازی",
+        "Succeeded" => "موفق",
+        "Failed" => "ناموفق",
+        "Cancelled" => "لغو شد",
+        _ => status ?? "—"
+    };
+
+    private static string JobClass(string? status) => status switch
+    {
+        "Succeeded" => "ok",
+        "Failed" => "err",
+        "Cancelled" => "na",
+        _ => "busy"
+    };
+
+    private static string FormatBytes(long bytes)
+    {
+        if (bytes <= 0) return "0 B";
+        if (bytes < 1024) return $"{bytes} B";
+        if (bytes < 1024 * 1024) return $"{bytes / 1024.0:0.#} KB";
+        return $"{bytes / (1024.0 * 1024.0):0.##} MB";
+    }
+
+    private static string ShortSha(string? sha)
+        => string.IsNullOrWhiteSpace(sha) ? "—" : (sha.Length <= 12 ? sha : sha[..12] + "…");
+
+    /// <summary>
+    /// Reads the release the server created from the uploaded image. The server classifies
+    /// the board from the bytes, so this is the authoritative "which board did I just
+    /// upload for?" answer shown to the operator.
+    /// </summary>
+    private static async Task<ReleaseDto?> ReadUploadedAsync(HttpResponseMessage resp)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+            if (!doc.RootElement.TryGetProperty("release", out var rel)) return null;
+            return rel.Deserialize<ReleaseDto>(new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+        }
+        catch { /* not JSON */ }
+        return null;
+    }
+
+    private static async Task<string> ErrorMessageAsync(HttpResponseMessage resp)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+            if (doc.RootElement.TryGetProperty("error", out var err) && err.ValueKind == JsonValueKind.String)
+                return err.GetString() ?? "خطا";
+            if (doc.RootElement.TryGetProperty("title", out var title) && title.ValueKind == JsonValueKind.String)
+                return title.GetString() ?? "خطا";
+        }
+        catch { /* not JSON */ }
+
+        return resp.StatusCode switch
+        {
+            System.Net.HttpStatusCode.Unauthorized => "نشست منقضی شده است؛ دوباره وارد شوید",
+            System.Net.HttpStatusCode.Forbidden => "برای این کار مجوز ندارید",
+            System.Net.HttpStatusCode.RequestEntityTooLarge => "فایل بزرگ‌تر از حد مجاز است",
+            _ => "خطا در ارتباط با سرور"
+        };
+    }
+
+    public void Dispose()
+    {
+        _cts?.Cancel();
+        _cts?.Dispose();
+        _cts = null;
+    }
+
+    // ------------------------------------------------------------------
+    //  DTOs (mirror api/v2/firmware)
+    // ------------------------------------------------------------------
+
+    public sealed class FirmwareOverview
+    {
+        /// <summary>Classic board's active release (legacy field, kept for old clients).</summary>
+        public ReleaseDto? Active { get; set; }
+        /// <summary>One entry per board channel - always both, active or not.</summary>
+        public List<BoardDto> Boards { get; set; } = new();
+        public List<ReleaseDto> Releases { get; set; } = new();
+        public List<DeviceRow> Devices { get; set; } = new();
+        public List<JobDto> Jobs { get; set; } = new();
+        public StatsDto Stats { get; set; } = new();
+        public DateTime ServerTime { get; set; }
+    }
+
+    public sealed class BoardDto
+    {
+        public Guid BoardTypeId { get; set; }
+        public string Model { get; set; } = "";
+        public string Board { get; set; } = "";
+        public string? HardwareTag { get; set; }
+        public bool IsActive { get; set; } = true;
+        public ReleaseDto? Active { get; set; }
+    }
+
+    public sealed class ReleaseDto
+    {
+        public Guid Id { get; set; }
+        public Guid? BoardTypeId { get; set; }
+        public string Version { get; set; } = "";
+        public string FileName { get; set; } = "";
+        public string FilePath { get; set; } = "";
+        public string Model { get; set; } = "";
+        public string Board { get; set; } = "";
+        public long SizeBytes { get; set; }
+        public string Sha256 { get; set; } = "";
+        public string? Notes { get; set; }
+        public bool IsActive { get; set; }
+        public DateTime CreatedAt { get; set; }
+        public string? CreatedBy { get; set; }
+        public DateTime? ActivatedAt { get; set; }
+    }
+
+    public sealed class DeviceRow
+    {
+        public Guid Id { get; set; }
+        public string DeviceId { get; set; } = "";
+        public string DisplayName { get; set; } = "";
+        public Guid CenterId { get; set; }
+        public string CenterName { get; set; } = "";
+        public bool IsActive { get; set; }
+        public DateTime? LastSeenAt { get; set; }
+        public bool Online { get; set; }
+        public string? FirmwareVersion { get; set; }
+        public DateTime? FirmwareReportedAt { get; set; }
+        public DateTime? FirmwareUpdatedAt { get; set; }
+        /// <summary>Hardware tag reported by the device ("d1mini32" for the D1 build).</summary>
+        public string? HardwareTag { get; set; }
+        /// <summary>Human label of the board this device belongs to.</summary>
+        public string Board { get; set; } = "";
+        /// <summary>Board assignment id (null when the device has no board yet).</summary>
+        public Guid? BoardTypeId { get; set; }
+        /// <summary>OTA channel model of this device's board.</summary>
+        public string Model { get; set; } = "";
+        /// <summary>True when the reported tag disagrees with the assigned board.</summary>
+        public bool BoardMismatch { get; set; }
+        public string State { get; set; } = "unknown";
+        public JobDto? Job { get; set; }
+    }
+
+    public sealed class JobDto
+    {
+        public Guid Id { get; set; }
+        public Guid DeviceGuid { get; set; }
+        public string DeviceId { get; set; } = "";
+        public Guid CenterId { get; set; }
+        public string FromVersion { get; set; } = "";
+        public string TargetVersion { get; set; } = "";
+        public string Status { get; set; } = "";
+        public DateTime CreatedAt { get; set; }
+        public string? CreatedBy { get; set; }
+        public DateTime? DeliveredAt { get; set; }
+        public DateTime? CompletedAt { get; set; }
+        public DateTime? LastReportAt { get; set; }
+        public int Attempts { get; set; }
+        public string? Error { get; set; }
+        public string? Message { get; set; }
+    }
+
+    public sealed class StatsDto
+    {
+        public int Total { get; set; }
+        public int UpToDate { get; set; }
+        public int Outdated { get; set; }
+        public int Unknown { get; set; }
+        public int Updating { get; set; }
+        public int Failed7d { get; set; }
+    }
+
+    public sealed class BulkResult
+    {
+        public int Queued { get; set; }
+        public int Skipped { get; set; }
+        /// <summary>Devices whose board has no active release (they cannot be updated).</summary>
+        public int NoRelease { get; set; }
+        /// <summary>Devices with no board type assigned.</summary>
+        public int NoBoard { get; set; }
+        /// <summary>Devices whose reported tag disagrees with the assigned board.</summary>
+        public int Mismatch { get; set; }
+        public string? Target { get; set; }
+        public string? Message { get; set; }
+    }
+
+    public sealed class CenterOption
+    {
+        public Guid Id { get; set; }
+        public string Name { get; set; } = "";
+    }
+}

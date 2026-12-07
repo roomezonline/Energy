@@ -3,6 +3,7 @@ using System.Globalization;
 using EnergyMonitor.Application.Energy;
 using EnergyMonitor.Application.Interfaces;
 using EnergyMonitor.Data;
+using EnergyMonitor.Domain.Security;
 using EnergyMonitor.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -10,7 +11,13 @@ using Microsoft.EntityFrameworkCore;
 
 namespace EnergyMonitor.Controllers;
 
-[Authorize(Roles = "SuperAdmin,RegionalAdmin,Admin,Operator,Viewer")]
+/// <summary>
+/// Legacy <c>api/devices</c> entry point, still used by the calibration, configuration,
+/// monitoring and dashboard pages. It is a sibling of <c>api/v2/devices</c> and must obey
+/// exactly the same rules: permission policies plus server-side centre scoping. The centre
+/// is always resolved from the device row, never from the caller's query string.
+/// </summary>
+[Authorize]
 [ApiController]
 [Route("api/devices")]
 public class DevicesController : ControllerBase
@@ -18,21 +25,34 @@ public class DevicesController : ControllerBase
     private readonly AppDbContext _db;
     private readonly IEnergySnapshotReader _snapshotReader;
     private readonly ILogger<DevicesController> _log;
+    private readonly ICenterAccess _access;
+    private readonly DeviceAuthService _auth;
 
     public DevicesController(
         AppDbContext db,
         IEnergySnapshotReader snapshotReader,
-        ILogger<DevicesController> log)
+        ILogger<DevicesController> log,
+        ICenterAccess access,
+        DeviceAuthService auth)
     {
         _db = db;
         _snapshotReader = snapshotReader;
         _log = log;
+        _access = access;
+        _auth = auth;
     }
 
+    [Authorize(Policy = PermissionCodes.DeviceView)]
     [HttpGet]
-    public async Task<IActionResult> GetAll()
+    public async Task<IActionResult> GetAll(CancellationToken ct)
     {
-        var devices = await _db.Devices
+        var allowed = await _access.AllowedCenterIdsAsync(ct);
+
+        var query = _db.Devices.AsNoTracking();
+        if (allowed is not null)
+            query = query.Where(d => allowed.Contains(d.CenterId));
+
+        var devices = await query
             .OrderByDescending(d => d.LastSeenAt)
             .Select(d => new
             {
@@ -52,28 +72,34 @@ public class DevicesController : ControllerBase
                 HasApiKey = d.ApiKeyHash != null && d.ApiKeyHash != "",
                 d.CreatedAt
             })
-            .ToListAsync();
+            .ToListAsync(ct);
         return Ok(devices);
     }
 
+    [Authorize(Policy = PermissionCodes.DeviceView)]
     [HttpGet("{id:guid}")]
-    public async Task<IActionResult> GetById(Guid id)
+    public async Task<IActionResult> GetById(Guid id, CancellationToken ct)
     {
-        var device = await _db.Devices.FindAsync(id);
+        var device = await _db.Devices.FindAsync(new object?[] { id }, ct);
         if (device is null) return NotFound();
+        if (!await _access.CanAccessCenterAsync(device.CenterId, ct)) return Forbid();
         return Ok(device);
     }
 
+    [Authorize(Policy = PermissionCodes.DeviceManage)]
     [HttpPost]
-    public async Task<IActionResult> Create([FromBody] DeviceCreateDto dto)
+    public async Task<IActionResult> Create([FromBody] DeviceCreateDto dto, CancellationToken ct)
     {
-        if (await _db.Devices.AnyAsync(d => d.DeviceId == dto.DeviceId))
+        if (!await _access.CanAccessCenterAsync(dto.CenterId, ct))
+            return Forbid();
+
+        if (await _db.Devices.AnyAsync(d => d.DeviceId == dto.DeviceId, ct))
             return Conflict(new { error = "DeviceId already exists" });
 
-        if (!await _db.Centers.AnyAsync(c => c.Id == dto.CenterId))
+        if (!await _db.Centers.AnyAsync(c => c.Id == dto.CenterId, ct))
             return BadRequest(new { error = "مرکز مورد نظر یافت نشد. ابتدا یک مرکز ایجاد کنید." });
 
-        if (dto.DeviceGroupId.HasValue && !await _db.DeviceGroups.AnyAsync(g => g.Id == dto.DeviceGroupId.Value))
+        if (dto.DeviceGroupId.HasValue && !await _db.DeviceGroups.AnyAsync(g => g.Id == dto.DeviceGroupId.Value, ct))
             return BadRequest(new { error = "گروه دستگاه یافت نشد" });
 
         var device = new DeviceInfo
@@ -89,21 +115,27 @@ public class DevicesController : ControllerBase
         };
 
         _db.Devices.Add(device);
-        await _db.SaveChangesAsync();
+        await _db.SaveChangesAsync(ct);
 
         return CreatedAtAction(nameof(GetById), new { id = device.Id }, device);
     }
 
+    [Authorize(Policy = PermissionCodes.DeviceManage)]
     [HttpPut("{id:guid}")]
-    public async Task<IActionResult> Update(Guid id, [FromBody] DeviceCreateDto dto)
+    public async Task<IActionResult> Update(Guid id, [FromBody] DeviceCreateDto dto, CancellationToken ct)
     {
-        var device = await _db.Devices.FindAsync(id);
+        var device = await _db.Devices.FindAsync(new object?[] { id }, ct);
         if (device is null) return NotFound();
 
-        if (await _db.Devices.AnyAsync(d => d.DeviceId == dto.DeviceId && d.Id != id))
+        // Both ends matter: the device's current centre and the centre it is being moved
+        // to. Checking only the destination lets a manager "steal" another centre's meter.
+        if (!await _access.CanAccessCenterAsync(device.CenterId, ct)) return Forbid();
+        if (!await _access.CanAccessCenterAsync(dto.CenterId, ct)) return Forbid();
+
+        if (await _db.Devices.AnyAsync(d => d.DeviceId == dto.DeviceId && d.Id != id, ct))
             return Conflict(new { error = "DeviceId already exists" });
 
-        if (dto.DeviceGroupId.HasValue && !await _db.DeviceGroups.AnyAsync(g => g.Id == dto.DeviceGroupId.Value))
+        if (dto.DeviceGroupId.HasValue && !await _db.DeviceGroups.AnyAsync(g => g.Id == dto.DeviceGroupId.Value, ct))
             return BadRequest(new { error = "گروه دستگاه یافت نشد" });
 
         device.DeviceId = dto.DeviceId;
@@ -115,36 +147,40 @@ public class DevicesController : ControllerBase
         device.Location = dto.Location;
         device.PhaseCount = dto.PhaseCount;
 
-        await _db.SaveChangesAsync();
+        await _db.SaveChangesAsync(ct);
         return Ok(device);
     }
 
+    [Authorize(Policy = PermissionCodes.DeviceManage)]
     [HttpDelete("{id:guid}")]
-    public async Task<IActionResult> Delete(Guid id)
+    public async Task<IActionResult> Delete(Guid id, CancellationToken ct)
     {
-        var device = await _db.Devices.FindAsync(id);
+        var device = await _db.Devices.FindAsync(new object?[] { id }, ct);
         if (device is null) return NotFound();
+        if (!await _access.CanAccessCenterAsync(device.CenterId, ct)) return Forbid();
 
-        if (await _db.EnergySnapshots.AnyAsync(s => s.DeviceId == device.DeviceId))
+        if (await _db.EnergySnapshots.AnyAsync(s => s.DeviceId == device.DeviceId, ct))
             return Conflict(new { error = "این دستگاه دارای داده است. ابتدا داده‌ها را پاک کنید." });
-        if (await _db.EnergyConsumptions.AnyAsync(c => c.DeviceId == device.DeviceId))
+        if (await _db.EnergyConsumptions.AnyAsync(c => c.DeviceId == device.DeviceId, ct))
             return Conflict(new { error = "این دستگاه دارای داده مصرفی است. ابتدا داده‌ها را پاک کنید." });
 
         _db.Devices.Remove(device);
-        await _db.SaveChangesAsync();
+        await _db.SaveChangesAsync(ct);
         return NoContent();
     }
 
     // One-shot "reset data" — deletes this device's consumption data, peak data,
     // snapshots and (center-level) invoices, then arms ResetPending so the next
     // publish tells the Arduino to reset its own tracker once. Device settings are
-    // untouched.
-    [Authorize(Roles = "SuperAdmin,RegionalAdmin,Admin")]
+    // untouched. This is a data-destructive configuration action, so it uses
+    // config.edit (the same permission that reveals the button in the UI).
+    [Authorize(Policy = PermissionCodes.ConfigEdit)]
     [HttpPost("{id:guid}/reset-data")]
     public async Task<IActionResult> ResetData(Guid id, CancellationToken ct)
     {
-        var device = await _db.Devices.FindAsync(id);
+        var device = await _db.Devices.FindAsync(new object?[] { id }, ct);
         if (device is null) return NotFound(new { error = "دستگاه یافت نشد" });
+        if (!await _access.CanAccessCenterAsync(device.CenterId, ct)) return Forbid();
 
         var deviceId = device.DeviceId;
         var strategy = _db.Database.CreateExecutionStrategy();
@@ -205,38 +241,53 @@ public class DevicesController : ControllerBase
     /// Issues a new API key for this device. The plaintext key is returned exactly once;
     /// only its SHA-256 hash is stored. Publishing with any other key is rejected.
     /// </summary>
-    [Authorize(Roles = "SuperAdmin,RegionalAdmin,Admin")]
+    [Authorize(Policy = PermissionCodes.DeviceKeyIssue)]
     [HttpPost("{id:guid}/api-key")]
-    public async Task<IActionResult> IssueApiKey(Guid id)
+    public async Task<IActionResult> IssueApiKey(Guid id, CancellationToken ct)
     {
-        var device = await _db.Devices.FindAsync(id);
+        var device = await _db.Devices.FindAsync(new object?[] { id }, ct);
         if (device is null) return NotFound(new { error = "دستگاه یافت نشد" });
+        if (!await _access.CanAccessCenterAsync(device.CenterId, ct)) return Forbid();
 
-        var apiKey = DeviceAuthService.GenerateKey();
+        // Derived from the immutable device number so it can always be regenerated; see
+        // DeviceAuthService. Delivery is queued and happens on the device's next publish.
+        var apiKey = _auth.DeriveDeviceKey(device.DeviceId);
+        var now = DateTime.UtcNow;
         device.ApiKeyHash = DeviceAuthService.HashKey(apiKey);
-        device.ApiKeyIssuedAt = DateTime.UtcNow;
-        await _db.SaveChangesAsync();
+        device.ApiKeyIssuedAt = now;
+        device.ApiKeyApprovedAt = now;
+        device.ApiKeyRefreshAt = now;
+        device.ApiKeyDeliveredAt = null;
+        device.ApiKeyConfirmedAt = null;
+        device.ApiKeyLastError = null;
+        await _db.SaveChangesAsync(ct);
 
-        _log.LogWarning("API key issued for device {DeviceId}; previous key (if any) is now invalid", device.DeviceId);
+        _log.LogWarning("API key issued for device {DeviceId}; queued for delivery on its next publish", device.DeviceId);
 
         return Ok(new
         {
             deviceId = device.DeviceId,
             apiKey,
-            note = "این کلید فقط یک بار نمایش داده می‌شود. آن را در تنظیمات دستگاه ذخیره کنید."
+            note = "کلید روی دستگاه به‌صورت خودکار اعمال می‌شود؛ این مقدار را برای نصب دستی نگه دارید."
         });
     }
 
-    [Authorize(Roles = "SuperAdmin,RegionalAdmin,Admin")]
+    [Authorize(Policy = PermissionCodes.DeviceKeyIssue)]
     [HttpPost("{id:guid}/api-key/revoke")]
-    public async Task<IActionResult> RevokeApiKey(Guid id)
+    public async Task<IActionResult> RevokeApiKey(Guid id, CancellationToken ct)
     {
-        var device = await _db.Devices.FindAsync(id);
+        var device = await _db.Devices.FindAsync(new object?[] { id }, ct);
         if (device is null) return NotFound(new { error = "دستگاه یافت نشد" });
+        if (!await _access.CanAccessCenterAsync(device.CenterId, ct)) return Forbid();
 
         device.ApiKeyHash = null;
         device.ApiKeyIssuedAt = null;
-        await _db.SaveChangesAsync();
+        device.ApiKeyApprovedAt = null;
+        device.ApiKeyRefreshAt = null;
+        device.ApiKeyDeliveredAt = null;
+        device.ApiKeyConfirmedAt = null;
+        device.ApiKeyLastError = null;
+        await _db.SaveChangesAsync(ct);
 
         _log.LogWarning("API key revoked for device {DeviceId}", device.DeviceId);
         return Ok(new { ok = true, deviceId = device.DeviceId });
@@ -275,6 +326,7 @@ public class DevicesController : ControllerBase
     /// interval. The operator interface uses this as the "device" figure, so a calibration
     /// can never be validated with a number that was typed in by hand.
     /// </summary>
+    [Authorize(Policy = PermissionCodes.CalibrationView)]
     [HttpGet("{id:guid}/calibration/preview")]
     public async Task<IActionResult> CalibrationPreview(
         Guid id,
@@ -296,6 +348,7 @@ public class DevicesController : ControllerBase
 
         var device = await _db.Devices.AsNoTracking().FirstOrDefaultAsync(d => d.Id == id, ct);
         if (device is null) return NotFound(new { error = "دستگاه یافت نشد" });
+        if (!await _access.CanAccessCenterAsync(device.CenterId, ct)) return Forbid();
 
         // Exactly the same reader (and therefore the same de-duplication, sanity bounds
         // and plausibility rules) that ValidateCalibration uses. Preview and validation
@@ -347,14 +400,183 @@ public class DevicesController : ControllerBase
     }
 
     /// <summary>Calibration audit trail of one device, newest first.</summary>
+    [Authorize(Policy = PermissionCodes.CalibrationView)]
     [HttpGet("{id:guid}/calibration/audits")]
     public async Task<IActionResult> CalibrationAudits(Guid id, [FromQuery] int take = 50, CancellationToken ct = default)
     {
         var device = await _db.Devices.AsNoTracking().FirstOrDefaultAsync(d => d.Id == id, ct);
         if (device is null) return NotFound(new { error = "دستگاه یافت نشد" });
+        if (!await _access.CanAccessCenterAsync(device.CenterId, ct)) return Forbid();
 
         var audits = await ReadCalibrationAuditsAsync(device.DeviceId, Math.Clamp(take, 1, 200), ct);
         return Ok(audits);
+    }
+
+    /// <summary>
+    /// The manual multiplicative factor set that governs every value this meter publishes.
+    ///
+    /// The raw PZEM register is never the recorded number: the firmware multiplies it by
+    /// these factors before publishing, and the server stores/aggregates/bills only the
+    /// result. GET also returns the latest live readings so the panel can show "the device
+    /// says X" next to the operator's "the reference says Y" and compute the new factor.
+    /// </summary>
+    [Authorize(Policy = PermissionCodes.CalibrationView)]
+    [HttpGet("{id:guid}/calibration/factors")]
+    public async Task<IActionResult> GetCalibrationFactors(Guid id, CancellationToken ct)
+    {
+        var device = await _db.Devices.AsNoTracking().FirstOrDefaultAsync(d => d.Id == id, ct);
+        if (device is null) return NotFound(new { error = "دستگاه یافت نشد" });
+        if (!await _access.CanAccessCenterAsync(device.CenterId, ct)) return Forbid();
+
+        var latest = await _db.EnergySnapshots.AsNoTracking()
+            .Where(s => s.DeviceId == device.DeviceId)
+            .OrderByDescending(s => s.Timestamp)
+            .FirstOrDefaultAsync(ct);
+
+        return Ok(new
+        {
+            deviceGuid = device.Id,
+            deviceId = device.DeviceId,
+            displayName = device.DisplayName,
+            phaseCount = device.PhaseCount,
+            enabled = device.CalEnabled,
+            revision = device.CalRevision,
+            appliedRevision = device.CalAppliedRevision,
+            appliedAtUtc = device.CalAppliedAt,
+            updatedAtUtc = device.CalUpdatedAt,
+            updatedBy = device.CalUpdatedBy,
+            note = device.CalNote,
+            latestUtc = latest?.Timestamp,
+            // Flat, not nested: the panel binds these straight onto its factor grid and
+            // the same key names are used by the firmware push (calVA…calOC). A nested
+            // object here silently deserialised as "all factors default", i.e. the panel
+            // would have shown 1.0 for a meter that was running something else.
+            va = device.CalVA, ia = device.CalIA, pa = device.CalPA,
+            pfa = device.CalPfA, ea = device.CalEA, oa = device.CalOA,
+            vb = device.CalVB, ib = device.CalIB, pb = device.CalPB,
+            pfb = device.CalPfB, eb = device.CalEB, ob = device.CalOB,
+            vc = device.CalVC, ic = device.CalIC, pc = device.CalPC,
+            pfc = device.CalPfC, ec = device.CalEC, oc = device.CalOC,
+            latest = latest is null ? null : new
+            {
+                a = new { v = latest.VoltageA, i = latest.CurrentA, p = latest.PowerA, pf = latest.PfA, e = latest.EnergyA },
+                b = new { v = latest.VoltageB, i = latest.CurrentB, p = latest.PowerB, pf = latest.PfB, e = latest.EnergyB },
+                c = new { v = latest.VoltageC, i = latest.CurrentC, p = latest.PowerC, pf = latest.PfC, e = latest.EnergyC }
+            },
+            // The certificate is an OPTIONAL seal; manual factors are the normal path.
+            isCalibrated = device.IsCalibrated,
+            calibrationValidUntil = device.CalibrationValidUntil
+        });
+    }
+
+    /// <summary>
+    /// Saves the manual factor set and bumps the revision so the meter fetches it on its
+    /// next publish. Nothing is applied retroactively: the device multiplies only NEW
+    /// increments, so changing a factor can never rewrite history or make a counter jump.
+    /// </summary>
+    [Authorize(Policy = PermissionCodes.CalibrationEdit)]
+    [HttpPut("{id:guid}/calibration/factors")]
+    public async Task<IActionResult> SetCalibrationFactors(
+        Guid id, [FromBody] CalibrationFactorsDto dto, CancellationToken ct)
+    {
+        if (dto is null) return BadRequest(new { error = "مقادیر کالیبراسیون ارسال نشد" });
+
+        var device = await _db.Devices.FirstOrDefaultAsync(d => d.Id == id, ct);
+        if (device is null) return NotFound(new { error = "دستگاه یافت نشد" });
+        if (!await _access.CanAccessCenterAsync(device.CenterId, ct)) return Forbid();
+
+        var errors = new List<string>();
+        static string? BadGain(string label, decimal? v)
+            => v is not null && (v < 0.1m || v > 10m)
+                ? $"{label}: ضریب باید بین ۰.۱ و ۱۰ باشد"
+                : null;
+
+        static string? BadOffset(string label, decimal? v)
+            => v is not null && (v < -50m || v > 50m)
+                ? $"{label}: آفست باید بین ۵۰- و ۵۰ آمپر باشد"
+                : null;
+
+        foreach (var (label, value) in new[]
+        {
+            ("ولتاژ A", dto.VA), ("جریان A", dto.IA), ("توان A", dto.PA), ("PF A", dto.PfA), ("انرژی A", dto.EA),
+            ("ولتاژ B", dto.VB), ("جریان B", dto.IB), ("توان B", dto.PB), ("PF B", dto.PfB), ("انرژی B", dto.EB),
+            ("ولتاژ C", dto.VC), ("جریان C", dto.IC), ("توان C", dto.PC), ("PF C", dto.PfC), ("انرژی C", dto.EC)
+        })
+        {
+            var error = BadGain(label, value);
+            if (error is not null) errors.Add(error);
+        }
+
+        foreach (var (label, value) in new[]
+        {
+            ("آفست A", dto.OA), ("آفست B", dto.OB), ("آفست C", dto.OC)
+        })
+        {
+            var error = BadOffset(label, value);
+            if (error is not null) errors.Add(error);
+        }
+
+        if (errors.Count > 0)
+            return BadRequest(new { error = string.Join("؛ ", errors), issues = errors });
+
+        if (dto.Enabled is not null) device.CalEnabled = dto.Enabled.Value;
+        if (dto.VA is not null) device.CalVA = dto.VA.Value;
+        if (dto.IA is not null) device.CalIA = dto.IA.Value;
+        if (dto.PA is not null) device.CalPA = dto.PA.Value;
+        if (dto.PfA is not null) device.CalPfA = dto.PfA.Value;
+        if (dto.EA is not null) device.CalEA = dto.EA.Value;
+        if (dto.OA is not null) device.CalOA = dto.OA.Value;
+        if (dto.VB is not null) device.CalVB = dto.VB.Value;
+        if (dto.IB is not null) device.CalIB = dto.IB.Value;
+        if (dto.PB is not null) device.CalPB = dto.PB.Value;
+        if (dto.PfB is not null) device.CalPfB = dto.PfB.Value;
+        if (dto.EB is not null) device.CalEB = dto.EB.Value;
+        if (dto.OB is not null) device.CalOB = dto.OB.Value;
+        if (dto.VC is not null) device.CalVC = dto.VC.Value;
+        if (dto.IC is not null) device.CalIC = dto.IC.Value;
+        if (dto.PC is not null) device.CalPC = dto.PC.Value;
+        if (dto.PfC is not null) device.CalPfC = dto.PfC.Value;
+        if (dto.EC is not null) device.CalEC = dto.EC.Value;
+        if (dto.OC is not null) device.CalOC = dto.OC.Value;
+
+        // Never let the displayed power and the billed energy silently disagree: the same
+        // PZEM measurement feeds both, so a mismatch means one of the two factors is a
+        // typo. The save still succeeds (an operator may have a reason) but the answer
+        // carries the warning so the panel can show it in red.
+        var warnings = new List<string>();
+        static void CheckLink(string phase, decimal p, decimal e, List<string> into)
+        {
+            if (p <= 0 || e <= 0) return;
+            if (Math.Abs(e / p - 1m) > 0.03m)
+                into.Add($"فاز {phase}: ضریب انرژی با ضریب توان اختلاف بیش از ۳٪ دارد "
+                         + "(نمایش توان و انرژی صورتحساب از هم جدا می‌شوند)");
+        }
+        CheckLink("A", device.CalPA, device.CalEA, warnings);
+        CheckLink("B", device.CalPB, device.CalEB, warnings);
+        CheckLink("C", device.CalPC, device.CalEC, warnings);
+
+        device.CalRevision = device.CalRevision is <= 0 or int.MaxValue ? 1 : device.CalRevision + 1;
+        device.CalUpdatedAt = DateTime.UtcNow;
+        device.CalUpdatedBy = User.Identity?.Name;
+        if (dto.Note is not null) device.CalNote = dto.Note.Trim();
+
+        await _db.SaveChangesAsync(ct);
+
+        _log.LogWarning(
+            "Calibration factors for {Device} saved by {User}; revision {Rev}. Warnings: {Warnings}",
+            device.DeviceId, User.Identity?.Name, device.CalRevision,
+            warnings.Count == 0 ? "none" : string.Join(" | ", warnings));
+
+        return Ok(new
+        {
+            ok = true,
+            revision = device.CalRevision,
+            appliedRevision = device.CalAppliedRevision,
+            warnings,
+            // The meter applies it on its next publish; the UI polls this endpoint (or the
+            // device list) to show the green "applied" tick.
+            message = "ذخیره شد؛ در انتشار بعدی (حداکثر ۱۵ ثانیه) روی دستگاه اعمال می‌شود."
+        });
     }
 
     /// <summary>
@@ -362,18 +584,33 @@ public class DevicesController : ControllerBase
     /// produce billable energy, plus the most recent audit decisions. A meter that is not
     /// calibrated blocks invoice issuance, so this is the operator's primary health signal.
     /// </summary>
+    [Authorize(Policy = PermissionCodes.CalibrationView)]
     [HttpGet("calibration/summary")]
     public async Task<IActionResult> CalibrationSummary(CancellationToken ct)
     {
-        var devices = await _db.Devices.AsNoTracking()
+        var allowed = await _access.AllowedCenterIdsAsync(ct);
+
+        var deviceQuery = _db.Devices.AsNoTracking();
+        if (allowed is not null)
+            deviceQuery = deviceQuery.Where(d => allowed.Contains(d.CenterId));
+
+        var deviceRows = await deviceQuery
             .Select(d => new
             {
+                d.DeviceId,
                 d.IsActive,
                 d.IsCalibrated,
                 d.CalibrationValidUntil,
                 HasApiKey = d.ApiKeyHash != null && d.ApiKeyHash != ""
             })
             .ToListAsync(ct);
+        var devices = deviceRows;
+
+        // A scoped user's summary must count only its own devices' audits; SuperAdmin
+        // (allowed == null) keeps the fleet-wide figures.
+        List<string>? scopeDeviceIds = allowed is null
+            ? null
+            : deviceRows.Select(d => d.DeviceId).ToList();
 
         var now = DateTime.UtcNow;
         // "Calibrated" is a historical fact; "billable" is the current right to invoice.
@@ -384,16 +621,10 @@ public class DevicesController : ControllerBase
 
         var expiringBy = now.AddDays(30);
 
-        var recent = await ReadCalibrationAuditsAsync(null, 20, ct);
+        var recent = await ReadCalibrationAuditsAsync(null, 20, ct, scopeDeviceIds);
 
         var since = DateTime.UtcNow.AddDays(-7);
-        var windowCounts = await _db.Database
-            .SqlQueryRaw<CalibrationActionCount>(
-                @"SELECT Action, COUNT(*) AS Total
-                  FROM dbo.DeviceCalibrationAudits
-                  WHERE PerformedAt >= {0}
-                  GROUP BY Action", since)
-            .ToListAsync(ct);
+        var windowCounts = await ReadCalibrationActionCountsAsync(since, ct, scopeDeviceIds);
 
         int CountOf(string action) => windowCounts
             .Where(x => string.Equals(x.Action, action, StringComparison.OrdinalIgnoreCase))
@@ -443,7 +674,7 @@ public class DevicesController : ControllerBase
     }
 
     private async Task<List<CalibrationAuditRow>> ReadCalibrationAuditsAsync(
-        string? deviceId, int take, CancellationToken ct)
+        string? deviceId, int take, CancellationToken ct, IReadOnlyCollection<string>? scopeDeviceIds = null)
     {
         const string select =
             @"SELECT TOP ({0}) a.Id, a.DeviceId, d.DisplayName AS DeviceName,
@@ -453,13 +684,26 @@ public class DevicesController : ControllerBase
 
         try
         {
-            return deviceId is null
-                ? await _db.Database
-                    .SqlQueryRaw<CalibrationAuditRow>(select + " ORDER BY a.PerformedAt DESC", take)
-                    .ToListAsync(ct)
-                : await _db.Database
+            if (deviceId is not null)
+                return await _db.Database
                     .SqlQueryRaw<CalibrationAuditRow>(select + " WHERE a.DeviceId = {1} ORDER BY a.PerformedAt DESC", take, deviceId)
                     .ToListAsync(ct);
+
+            if (scopeDeviceIds is null)
+                return await _db.Database
+                    .SqlQueryRaw<CalibrationAuditRow>(select + " ORDER BY a.PerformedAt DESC", take)
+                    .ToListAsync(ct);
+
+            if (scopeDeviceIds.Count == 0)
+                return new List<CalibrationAuditRow>();
+
+            var ids = scopeDeviceIds.ToArray();
+            var inClause = BuildInClause(ids, startIndex: 1);
+            var args = new object[] { take }.Concat(ids.Cast<object>()).ToArray();
+            return await _db.Database
+                .SqlQueryRaw<CalibrationAuditRow>(
+                    select + $" WHERE a.DeviceId IN ({inClause}) ORDER BY a.PerformedAt DESC", args)
+                .ToListAsync(ct);
         }
         catch (Exception ex)
         {
@@ -469,6 +713,40 @@ public class DevicesController : ControllerBase
             throw;
         }
     }
+
+    /// <summary>
+    /// Calibration decisions in a window, optionally restricted to a set of device ids.
+    /// The ids come from the device table (never from the request), and are passed as SQL
+    /// parameters, so the generated IN-list cannot be injected into.
+    /// </summary>
+    private async Task<List<CalibrationActionCount>> ReadCalibrationActionCountsAsync(
+        DateTime since, CancellationToken ct, IReadOnlyCollection<string>? scopeDeviceIds)
+    {
+        const string select =
+            @"SELECT Action, COUNT(*) AS Total
+              FROM dbo.DeviceCalibrationAudits
+              WHERE PerformedAt >= {0}";
+
+        if (scopeDeviceIds is null)
+            return await _db.Database
+                .SqlQueryRaw<CalibrationActionCount>(select + " GROUP BY Action", since)
+                .ToListAsync(ct);
+
+        if (scopeDeviceIds.Count == 0)
+            return new List<CalibrationActionCount>();
+
+        var ids = scopeDeviceIds.ToArray();
+        var inClause = BuildInClause(ids, startIndex: 1);
+        var args = new object[] { since }.Concat(ids.Cast<object>()).ToArray();
+        return await _db.Database
+            .SqlQueryRaw<CalibrationActionCount>(
+                select + $" AND DeviceId IN ({inClause}) GROUP BY Action", args)
+            .ToListAsync(ct);
+    }
+
+    /// <summary>Builds "{n}, {n+1}, ..." placeholders for a parameterised IN-list.</summary>
+    private static string BuildInClause(string[] values, int startIndex)
+        => string.Join(",", values.Select((_, i) => "{" + (startIndex + i) + "}"));
 
     private static bool TryParseUtc(string? value, out DateTime utc)
     {
@@ -493,7 +771,7 @@ public class DevicesController : ControllerBase
     /// the allowed tolerance. Until this succeeds, invoices that include the device are
     /// refused — an unverified meter is an estimate, not a bill.
     /// </summary>
-    [Authorize(Roles = "SuperAdmin,RegionalAdmin,Admin")]
+    [Authorize(Policy = PermissionCodes.CalibrationEdit)]
     [HttpPost("{id:guid}/calibration/validate")]
     public async Task<IActionResult> ValidateCalibration(Guid id, [FromBody] CalibrationValidationDto dto, CancellationToken ct)
     {
@@ -523,6 +801,7 @@ public class DevicesController : ControllerBase
 
         var device = await _db.Devices.FindAsync(new object?[] { id }, ct);
         if (device is null) return NotFound(new { error = "دستگاه یافت نشد" });
+        if (!await _access.CanAccessCenterAsync(device.CenterId, ct)) return Forbid();
 
         // Both numbers must describe the SAME interval. Comparing a lifetime cumulative
         // register with a reference interval reading would validate almost anything.
@@ -672,7 +951,7 @@ public class DevicesController : ControllerBase
         });
     }
 
-    [Authorize(Roles = "SuperAdmin,RegionalAdmin,Admin")]
+    [Authorize(Policy = PermissionCodes.CalibrationEdit)]
     [HttpPost("{id:guid}/calibration/revoke")]
     public async Task<IActionResult> RevokeCalibration(
         Guid id,
@@ -681,6 +960,7 @@ public class DevicesController : ControllerBase
     {
         var device = await _db.Devices.FindAsync(new object?[] { id }, ct);
         if (device is null) return NotFound(new { error = "دستگاه یافت نشد" });
+        if (!await _access.CanAccessCenterAsync(device.CenterId, ct)) return Forbid();
 
         device.IsCalibrated = false;
         device.CalibratedAt = null;
@@ -776,6 +1056,39 @@ public class CalibrationValidationDto
 public class CalibrationRevokeDto
 {
     public string? Reason { get; set; }
+}
+
+/// <summary>
+/// Manual factor set for one meter. Every field is nullable so a caller can change one
+/// value without restating the rest; the panel sends the full set.
+/// Factors are plain multipliers: "the device shows 1.0 A, the clamp says 1.5 A" → 1.5.
+/// </summary>
+public class CalibrationFactorsDto
+{
+    public bool? Enabled { get; set; }
+
+    public decimal? VA { get; set; }
+    public decimal? IA { get; set; }
+    public decimal? PA { get; set; }
+    public decimal? PfA { get; set; }
+    public decimal? EA { get; set; }
+    public decimal? OA { get; set; }
+
+    public decimal? VB { get; set; }
+    public decimal? IB { get; set; }
+    public decimal? PB { get; set; }
+    public decimal? PfB { get; set; }
+    public decimal? EB { get; set; }
+    public decimal? OB { get; set; }
+
+    public decimal? VC { get; set; }
+    public decimal? IC { get; set; }
+    public decimal? PC { get; set; }
+    public decimal? PfC { get; set; }
+    public decimal? EC { get; set; }
+    public decimal? OC { get; set; }
+
+    public string? Note { get; set; }
 }
 
 /// <summary>One row of the calibration audit trail (mapped from raw SQL).</summary>
