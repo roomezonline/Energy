@@ -59,6 +59,10 @@ EnergyMonitor/stderr.txt
 EnergyMonitor/stdout.txt
 
 ## Production secrets — never commit; publish copies them from disk
+## The real connection string / keys live in appsettings.json and
+## appsettings.Production.json on the build machine only. The repository
+## carries appsettings.example.json with placeholders.
+EnergyMonitor/appsettings.json
 EnergyMonitor/appsettings.Production.json
 appsettings.Production.json
 appsettings.*.local.json

@@ -218,7 +218,11 @@ public class AppDbContext : DbContext
             e.Property(x => x.FilePath).HasMaxLength(400);
             e.Property(x => x.Sha256).HasMaxLength(64);
             e.HasIndex(x => new { x.Model, x.Version }).IsUnique();
-            e.HasOne<BoardType>().WithMany().HasForeignKey(x => x.BoardTypeId);
+            // Bind the relationship through the navigation property. Using
+            // HasOne<BoardType>() here left FirmwareRelease.BoardType unpaired, so EF
+            // convention created a second relationship with a shadow FK (BoardTypeId1)
+            // and every query failed with "Invalid column name 'BoardTypeId1'".
+            e.HasOne(x => x.BoardType).WithMany().HasForeignKey(x => x.BoardTypeId);
         });
         model.Entity<FirmwareUpdateJob>(e =>
         {

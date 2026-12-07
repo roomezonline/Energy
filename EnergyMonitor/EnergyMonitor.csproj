@@ -4,6 +4,9 @@
     <TargetFramework>net8.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <!-- Local development secrets live outside the repository (dotnet user-secrets).
+         appsettings*.json in git carry placeholders only. -->
+    <UserSecretsId>energycal-local-dev</UserSecretsId>
   </PropertyGroup>
 
   <ItemGroup>
